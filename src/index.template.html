@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OmniCBT — Past Questions to CBT</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#1F6E5C">
+<meta name="description" content="Turn past-question PDFs into timed computer-based tests (CBT) you can practise offline.">
+
+<!-- Script load diagnostics: tracks every external resource so we can tell
+     you exactly which one your network is blocking, instead of a generic
+     "Script error." --> 
+<script>
+  window.__loadStatus = {};
+  window.__markLoad = function(id){ window.__loadStatus[id] = "ok"; };
+  window.__markFail = function(id, src){ window.__loadStatus[id] = "FAILED: " + src; window.__renderDiagnostics && window.__renderDiagnostics(); };
+</script>
+
+<!-- Fonts -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+
+<!-- KaTeX -->
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.css">
+<script id="lib-katex" src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/katex.min.js" onload="__markLoad('katex')" onerror="__markFail('katex', this.src)"></script>
+<script id="lib-katex-auto" src="https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.9/contrib/auto-render.min.js" onload="__markLoad('katex-auto')" onerror="__markFail('katex-auto', this.src)"></script>
+
+<!-- PDF.js -->
+<script id="lib-pdfjs" src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" onload="__markLoad('pdfjs')" onerror="__markFail('pdfjs', this.src)"></script>
+
+<!-- React -->
+<script id="lib-react" src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js" onload="__markLoad('react')" onerror="__markFail('react', this.src)"></script>
+<script id="lib-reactdom" src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js" onload="__markLoad('react-dom')" onerror="__markFail('react-dom', this.src)"></script>
+
+<!-- Lucide -->
+<script id="lib-lucide" src="https://cdn.jsdelivr.net/npm/lucide@0.363.0/dist/umd/lucide.js" onload="__markLoad('lucide')" onerror="__markFail('lucide', this.src)"></script>
+
+<!-- Tailwind (play CDN) -->
+<script id="lib-tailwind" src="https://cdn.tailwindcss.com/3.4.17" onload="__markLoad('tailwind')" onerror="__markFail('tailwind', this.src)"></script>
+
+<style>
+  :root{
+    --paper: #FAF7EF;
+    --paper-raised:#FFFFFF;
+    --ink: #1C2541;
+    --ink-soft:#5B6478;
+    --rule: #E3DFD2;
+    --gold:#1F6E5C;
+    --gold-soft:#DCEEE8;
+    --correct:#2E6B4F;
+    --correct-soft:#E3F0E7;
+    --wrong:#B0413E;
+    --wrong-soft:#F6E3E1;
+    --flag:#B08D3E;
+    --flag-soft:#FBF0D9;
+    --dot: rgba(28,37,65,0.07);
+  }
+  :root[data-theme="dark"]{
+    --paper:#14181F;
+    --paper-raised:#1B212B;
+    --ink:#EDEAE0;
+    --ink-soft:#9CA3B5;
+    --rule:#2C3341;
+    --gold:#4FBFA0;
+    --gold-soft:#163430;
+    --correct:#5FBF8E;
+    --correct-soft:#173225;
+    --wrong:#E27E7A;
+    --wrong-soft:#33191A;
+    --flag:#D6B15C;
+    --flag-soft:#332B16;
+    --dot: rgba(237,234,224,0.06);
+  }
+  @media (prefers-color-scheme: dark){
+    :root:not([data-theme="light"]){
+      --paper:#14181F; --paper-raised:#1B212B; --ink:#EDEAE0; --ink-soft:#9CA3B5;
+      --rule:#2C3341; --gold:#4FBFA0; --gold-soft:#163430; --correct:#5FBF8E;
+      --correct-soft:#173225; --wrong:#E27E7A; --wrong-soft:#33191A; --flag:#D6B15C; --flag-soft:#332B16;
+      --dot: rgba(237,234,224,0.06);
+    }
+  }
+  html,body{
+    background-color:var(--paper); color:var(--ink); font-family:'Inter',sans-serif;
+    background-image: radial-gradient(var(--dot) 1.1px, transparent 1.1px);
+    background-size: 18px 18px;
+  }
+  body{ margin:0; }
+  .serif{ font-family:'Source Serif 4', serif; }
+  .mono{ font-family:'JetBrains Mono', monospace; }
+  ::selection{ background:var(--gold-soft); }
+  .rule{ border-color: var(--rule) !important; }
+  .card{ background:var(--paper-raised); border:1px solid var(--rule); }
+  .scrollthin::-webkit-scrollbar{ width:8px; height:8px; }
+  .scrollthin::-webkit-scrollbar-thumb{ background:var(--rule); border-radius:8px; }
+  .katex{ font-size:1.05em; }
+  @keyframes fadeUp{ from{opacity:0; transform:translateY(6px);} to{opacity:1; transform:translateY(0);} }
+  .fade-up{ animation: fadeUp .35s ease both; }
+  @keyframes dash{ to{ stroke-dashoffset: 0; } }
+  .progress-ring{ animation: dash 1.1s cubic-bezier(.2,.7,.2,1) forwards; }
+  @media (prefers-reduced-motion: reduce){ .fade-up, .progress-ring{ animation: none !important; } }
+  .toast-in{ animation: toastIn .25s ease both; }
+  @keyframes toastIn{ from{opacity:0; transform:translateY(8px);} to{opacity:1; transform:translateY(0);} }
+  input:focus-visible, button:focus-visible, [tabindex]:focus-visible{ outline: 2px solid var(--gold); outline-offset:2px; }
+  .paper-lines{
+    background-image: repeating-linear-gradient(var(--paper) 0 27px, var(--rule) 27px 28px);
+  }
+</style>
+</head>
+<body>
+<div id="root">
+  <div style="font-family:sans-serif;max-width:520px;margin:80px auto;padding:0 20px;color:#555;text-align:center;">
+    Loading OmniCBT…
+  </div>
+</div>
+
+<script>
+  // Surface any crash instead of leaving a blank page.
+  function showFatal(label, detail){
+    var root = document.getElementById("root");
+    if(root) root.innerHTML =
+      '<div style="font-family:sans-serif;max-width:560px;margin:40px auto;padding:20px;border:1px solid #e0a;border-radius:10px;color:#7a1f1f;background:#fff3f3;white-space:pre-wrap;word-break:break-word;">' +
+      '<strong>OmniCBT failed to load.</strong><br/><br/>' +
+      label + '<br/><br/>' +
+      (detail || '') +
+      '</div>' + (window.__diagnosticsHTML ? window.__diagnosticsHTML() : '');
+  }
+  window.addEventListener("error", function(e){
+    var detail = 'Error: ' + (e.message || "unknown") +
+      (e.filename ? ('\nat ' + e.filename + ':' + e.lineno + ':' + e.colno) : '') +
+      (e.error && e.error.stack ? ('\n\n' + e.error.stack) : '');
+    showFatal('A script threw an error.', detail);
+  });
+  window.addEventListener("unhandledrejection", function(e){
+    var reason = e.reason;
+    var detail = 'Unhandled promise rejection: ' + (reason && (reason.message || reason.toString ? reason.toString() : reason));
+    if(reason && reason.stack) detail += '\n\n' + reason.stack;
+    showFatal('A background task failed.', detail);
+  });
+
+  // Diagnostics: report exactly which external resource(s) failed to load,
+  // and if nothing has failed but the app still hasn't booted after a few
+  // seconds, dump the full load status so we know where it's stuck.
+  var REQUIRED = ["react","react-dom","lucide","tailwind","pdfjs","katex","katex-auto"];
+  window.__diagnosticsHTML = function(){
+    var rows = REQUIRED.map(function(id){
+      var st = window.__loadStatus[id] || "pending / never fired";
+      return '<div><strong>' + id + '</strong>: ' + st + '</div>';
+    }).join("");
+    return '<div style="font-family:sans-serif;max-width:560px;margin:16px auto;padding:16px;border:1px solid #ccc;border-radius:10px;font-size:13px;color:#333;background:#fafafa;">' +
+      '<strong>Resource load status</strong><br/><br/>' + rows + '</div>';
+  };
+  window.__renderDiagnostics = function(){
+    var anyFail = REQUIRED.some(function(id){ return window.__loadStatus[id] && window.__loadStatus[id].indexOf("FAILED") === 0; });
+    if(anyFail) showFatal("One or more required scripts failed to load — see below for exactly which one:", "");
+  };
+  setTimeout(function(){
+    var root = document.getElementById("root");
+    // If React never mounted (root still holds only our placeholder), report status.
+    if(root && root.textContent.indexOf("Loading OmniCBT") !== -1){
+      showFatal("The app never finished starting up (timed out after 8s).", "");
+    }
+  }, 8000);
+</script>
+
+<script id="app-compiled">
+/*__APP__*/
+</script>
+
+<script>
+  // Offline support: cache the app + its libraries after the first visit.
+  if("serviceWorker" in navigator && /^https?:$/.test(location.protocol)){
+    window.addEventListener("load", function(){ navigator.serviceWorker.register("sw.js").catch(function(){}); });
+  }
+</script>
+</body>
+</html>
