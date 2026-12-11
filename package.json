@@ -1,0 +1,7 @@
+{
+  "name": "omnicbt",
+  "private": true,
+  "version": "1.1.0",
+  "scripts": { "build": "node build.mjs" },
+  "devDependencies": { "esbuild": "^0.25.0" }
+}

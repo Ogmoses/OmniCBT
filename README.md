@@ -1,1 +1,40 @@
 # OmniCBT
+
+Turn past-question PDFs into a timed, computer-based test (CBT) you can practise on — in your browser, with no backend.
+
+Upload a PDF → an AI model (OpenAI, Gemini or Claude, using **your own API key**) extracts every question, option, answer and explanation → pick subjects/years → sit it in **Exam mode** (timed) or **Study mode** (instant feedback).
+
+## Using it
+
+Open `index.html` (or host the folder on any static host — GitHub Pages, Netlify, etc.), click **Set API Key**, then drop in a PDF.
+
+- **Scanned PDFs** are detected automatically and read from page images instead of text.
+- **Review & fix** (on the question-bank screen) lets you search every extracted question, spot ones that look wrong, and edit text, options, the correct answer or the explanation. In Study mode and on the results page there is also a **Fix this question** button. Fixes are saved with the paper.
+- **Export / Import** a paper as a `.omnicbt.json` file to back it up or move it to another device.
+- **Keyboard** (during a test): `A`–`E` or `1`–`5` answer · `←` `→` (or `P` `N`) move · `F` flag.
+- **Offline**: once opened over `http(s)` (not `file://`), the app caches itself and its libraries and works without internet. Only extracting a *new* PDF needs a connection.
+
+## Where your data lives
+
+Everything stays in your browser. Settings, history and the test in progress are in `localStorage`; extracted papers and diagram images are in `IndexedDB` (much roomier than `localStorage`, so papers are no longer dropped when space runs low). Your API key is stored in `localStorage` on your device and sent only to the provider you chose.
+
+## Project layout
+
+| File | What it is |
+| --- | --- |
+| `index.html` | **Built output** — what you open/host. Don't edit by hand. |
+| `src/app.jsx` | All the app code (React, JSX). Edit this. |
+| `src/index.template.html` | Page shell: styles, CDN scripts, error diagnostics. |
+| `build.mjs` | Compiles `app.jsx` and inlines it into `index.html`. |
+| `sw.js`, `manifest.webmanifest`, `icon.svg` | Offline support / installable app. |
+
+## Changing the code
+
+```bash
+npm install      # once — installs esbuild
+npm run build    # rebuilds index.html from src/
+```
+
+No in-browser compiler is used any more, so the page starts faster and doesn't depend on a Babel CDN. React, Tailwind, pdf.js, KaTeX and Lucide are still loaded from CDNs (pinned versions) and cached for offline use after the first visit.
+
+If you change `sw.js` or the files it caches, bump `CACHE` at the top of `sw.js` so existing users pick up the update.
