@@ -102,7 +102,10 @@
   .scrollthin::-webkit-scrollbar-thumb{ background:var(--rule); border-radius:8px; }
   .katex{ font-size:1.05em; }
   @keyframes fadeUp{ from{opacity:0; transform:translateY(6px);} to{opacity:1; transform:translateY(0);} }
-  .fade-up{ animation: fadeUp .35s ease both; }
+  /* "backwards", not "both": "both" would keep transform:translateY(0) on the
+     element for good, and any transform on a parent turns position:fixed
+     popups inside it into "positioned relative to this parent". */
+  .fade-up{ animation: fadeUp .35s ease backwards; }
   @keyframes dash{ to{ stroke-dashoffset: 0; } }
   .progress-ring{ animation: dash 1.1s cubic-bezier(.2,.7,.2,1) forwards; }
   @media (prefers-reduced-motion: reduce){ .fade-up, .progress-ring{ animation: none !important; } }
@@ -112,6 +115,9 @@
   .paper-lines{
     background-image: repeating-linear-gradient(var(--paper) 0 27px, var(--rule) 27px 28px);
   }
+  /* iPhones zoom the whole page when you tap a text field smaller than 16px,
+     which throws the popup off-screen. Keep fields at 16px on phones. */
+  @media (max-width: 640px){ input:not([type=range]):not([type=checkbox]):not([type=file]), textarea, select { font-size: 16px !important; } }
 </style>
 </head>
 <body>
@@ -1023,26 +1029,82 @@ function Header({ state, setState, onOpenSettings, autosaveTick, view, onNav }) 
   ))));
 }
 const modalStack = [];
+const isFormField = (el) => !!el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName);
 function Modal({ children, onClose, wide }) {
   const idRef = useRef({});
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
+  const dialogRef = useRef(null);
+  const [box, setBox] = useState(null);
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
   useEffect(() => {
     const me = idRef.current;
     modalStack.push(me);
+    document.body.style.overflow = "hidden";
     const onKey = (e) => {
       if (e.key === "Escape" && modalStack[modalStack.length - 1] === me && closeRef.current) closeRef.current();
     };
     window.addEventListener("keydown", onKey);
+    const vv = window.visualViewport;
+    const reveal = () => {
+      const a = document.activeElement;
+      if (isFormField(a) && dialogRef.current && dialogRef.current.contains(a)) a.scrollIntoView({ block: "center", behavior: "smooth" });
+    };
+    const update = () => {
+      setBox({ top: vv.offsetTop, left: vv.offsetLeft, width: vv.width, height: vv.height });
+      setKeyboardOpen((vv.scale || 1) <= 1.01 && window.innerHeight - vv.height > 120);
+      reveal();
+    };
+    if (vv) {
+      update();
+      vv.addEventListener("resize", update);
+      vv.addEventListener("scroll", update);
+    }
     return () => {
       window.removeEventListener("keydown", onKey);
+      if (vv) {
+        vv.removeEventListener("resize", update);
+        vv.removeEventListener("scroll", update);
+      }
       const i = modalStack.indexOf(me);
       if (i >= 0) modalStack.splice(i, 1);
+      if (modalStack.length === 0) document.body.style.overflow = "";
     };
   }, []);
-  return /* @__PURE__ */ React.createElement("div", { className: "fixed inset-0 z-[90] flex items-center justify-center p-4", style: { background: "rgba(15,15,20,0.45)" }, onMouseDown: (e) => {
-    if (e.target === e.currentTarget) onClose && onClose();
-  } }, /* @__PURE__ */ React.createElement("div", { role: "dialog", "aria-modal": "true", className: `fade-up card rounded-2xl shadow-2xl w-full ${wide ? "max-w-2xl" : "max-w-md"} max-h-[88vh] overflow-y-auto scrollthin` }, children));
+  const frame = box ? { top: box.top, left: box.left, width: box.width, height: box.height } : { top: 0, left: 0, right: 0, bottom: 0 };
+  return ReactDOM.createPortal(
+    /* @__PURE__ */ React.createElement(
+      "div",
+      {
+        className: `fixed z-[90] flex justify-center p-3 sm:p-4 ${keyboardOpen ? "items-end" : "items-center"}`,
+        style: { ...frame, background: "rgba(15,15,20,0.45)" },
+        onMouseDown: (e) => {
+          if (e.target === e.currentTarget) onClose && onClose();
+        }
+      },
+      /* @__PURE__ */ React.createElement(
+        "div",
+        {
+          ref: dialogRef,
+          role: "dialog",
+          "aria-modal": "true",
+          onFocus: (e) => {
+            const el = e.target;
+            if (isFormField(el)) setTimeout(() => {
+              try {
+                el.scrollIntoView({ block: "center", behavior: "smooth" });
+              } catch (_) {
+              }
+            }, 300);
+          },
+          className: `fade-up card rounded-2xl shadow-2xl w-full ${wide ? "max-w-2xl" : "max-w-md"} overflow-y-auto scrollthin`,
+          style: { maxHeight: "100%" }
+        },
+        children
+      )
+    ),
+    document.body
+  );
 }
 function SettingsModal({ state, setState, onClose, push }) {
   const [apiKey, setApiKey] = useState(state.apiKey);
@@ -1515,6 +1577,9 @@ function ChipMultiSelect({ options, selected, onChange, icon }) {
     );
   }));
 }
+function Collapsible({ title, summary, open, onToggle, children }) {
+  return /* @__PURE__ */ React.createElement("div", { className: "rounded-xl", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("button", { type: "button", onClick: onToggle, "aria-expanded": open, className: "w-full flex items-center justify-between gap-3 px-4 py-3 text-left" }, /* @__PURE__ */ React.createElement("span", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("span", { className: "block text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, title), !open && /* @__PURE__ */ React.createElement("span", { className: "block text-sm mt-0.5 truncate" }, summary)), /* @__PURE__ */ React.createElement(Icon, { name: open ? "chevron-up" : "chevron-down", size: 16 })), open && /* @__PURE__ */ React.createElement("div", { className: "px-4 pb-4" }, children));
+}
 function Toggle({ checked, onChange, label, desc }) {
   return /* @__PURE__ */ React.createElement(
     "button",
@@ -1567,6 +1632,8 @@ function ConfiguratorScreen({ state, setState, push, preset }) {
   const [showReview, setShowReview] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [openPool, setOpenPool] = useState(false);
+  const [openOrder, setOpenOrder] = useState(false);
   const statOf = (q) => qstats[`${pk}:${q.id}`];
   const now = Date.now();
   const inPool = (q, p) => {
@@ -1622,24 +1689,33 @@ function ConfiguratorScreen({ state, setState, push, preset }) {
     setPool("all");
     setOrdered(false);
     push("Progress reset", { tone: "save" });
-  }, className: "font-semibold px-2 py-0.5 rounded-md", style: { background: "var(--wrong)", color: "#fff" } }, "Yes"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmReset(false), className: "px-2 py-0.5 rounded-md", style: { border: "1px solid var(--rule)" } }, "No")) : /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmReset(true), className: "underline" }, "Reset progress"))))), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 space-y-6" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Subjects"), /* @__PURE__ */ React.createElement(ChipMultiSelect, { options: bank.availableSubjects, selected: subjects, onChange: setSubjects, icon: "book-open" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Years"), /* @__PURE__ */ React.createElement(ChipMultiSelect, { options: bank.availableYears, selected: years, onChange: setYears, icon: "calendar" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Which questions?"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2", role: "radiogroup", "aria-label": "Which questions" }, pools.map((p) => {
-    const n = counts[p.id];
-    const disabled = n === 0 && p.id !== "all";
-    return /* @__PURE__ */ React.createElement(
-      "button",
-      {
-        key: p.id,
-        role: "radio",
-        "aria-checked": pool === p.id,
-        disabled,
-        onClick: () => setPool(p.id),
-        className: "text-left rounded-xl px-3.5 py-3 transition disabled:opacity-40",
-        style: pool === p.id ? { border: "1.5px solid var(--gold)", background: "var(--gold-soft)" } : { border: "1px solid var(--rule)" }
-      },
-      /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2 text-sm font-semibold" }, /* @__PURE__ */ React.createElement("span", null, p.title), /* @__PURE__ */ React.createElement("span", { className: "mono text-xs" }, n)),
-      /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-0.5", style: { color: "var(--ink-soft)" } }, p.desc)
-    );
-  }))), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Mode"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2.5" }, [
+  }, className: "font-semibold px-2 py-0.5 rounded-md", style: { background: "var(--wrong)", color: "#fff" } }, "Yes"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmReset(false), className: "px-2 py-0.5 rounded-md", style: { border: "1px solid var(--rule)" } }, "No")) : /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmReset(true), className: "underline" }, "Reset progress"))))), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 space-y-6" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Subjects"), /* @__PURE__ */ React.createElement(ChipMultiSelect, { options: bank.availableSubjects, selected: subjects, onChange: setSubjects, icon: "book-open" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Years"), /* @__PURE__ */ React.createElement(ChipMultiSelect, { options: bank.availableYears, selected: years, onChange: setYears, icon: "calendar" })), /* @__PURE__ */ React.createElement(
+    Collapsible,
+    {
+      title: "Which questions?",
+      open: openPool,
+      onToggle: () => setOpenPool((v) => !v),
+      summary: `${(pools.find((p) => p.id === pool) || pools[3]).title} \xB7 ${counts[pool]} available`
+    },
+    /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2", role: "radiogroup", "aria-label": "Which questions" }, pools.map((p) => {
+      const n = counts[p.id];
+      const disabled = n === 0 && p.id !== "all";
+      return /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          key: p.id,
+          role: "radio",
+          "aria-checked": pool === p.id,
+          disabled,
+          onClick: () => setPool(p.id),
+          className: "text-left rounded-xl px-3.5 py-3 transition disabled:opacity-40",
+          style: pool === p.id ? { border: "1.5px solid var(--gold)", background: "var(--gold-soft)" } : { border: "1px solid var(--rule)" }
+        },
+        /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2 text-sm font-semibold" }, /* @__PURE__ */ React.createElement("span", null, p.title), /* @__PURE__ */ React.createElement("span", { className: "mono text-xs" }, n)),
+        /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-0.5", style: { color: "var(--ink-soft)" } }, p.desc)
+      );
+    }))
+  ), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Mode"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2.5" }, [
     { id: "exam", title: "Exam mode", desc: "Timed, palette navigation, results at the end", icon: "timer" },
     { id: "study", title: "Study mode", desc: "Untimed, instant feedback, explanations as you go", icon: "graduation-cap" }
   ].map((m) => /* @__PURE__ */ React.createElement(
@@ -1665,23 +1741,32 @@ function ConfiguratorScreen({ state, setState, push, preset }) {
       disabled: maxCount === 0,
       "aria-label": "Number of questions"
     }
-  ), /* @__PURE__ */ React.createElement("div", { className: "flex gap-1.5 mt-2 flex-wrap" }, [5, 10, 15, 20, 30, 50].filter((n) => n <= maxCount).map((n) => /* @__PURE__ */ React.createElement("button", { key: n, onClick: () => setCount(n), className: "px-2.5 py-1 rounded-full text-[11px]", style: { border: "1px solid var(--rule)" } }, n)), maxCount > 0 && /* @__PURE__ */ React.createElement("button", { onClick: () => setCount(maxCount), className: "px-2.5 py-1 rounded-full text-[11px]", style: { border: "1px solid var(--rule)" } }, "All (", maxCount, ")"))), /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5" }, /* @__PURE__ */ React.createElement(
-    Toggle,
+  ), /* @__PURE__ */ React.createElement("div", { className: "flex gap-1.5 mt-2 flex-wrap" }, [5, 10, 15, 20, 30, 50].filter((n) => n <= maxCount).map((n) => /* @__PURE__ */ React.createElement("button", { key: n, onClick: () => setCount(n), className: "px-2.5 py-1 rounded-full text-[11px]", style: { border: "1px solid var(--rule)" } }, n)), maxCount > 0 && /* @__PURE__ */ React.createElement("button", { onClick: () => setCount(maxCount), className: "px-2.5 py-1 rounded-full text-[11px]", style: { border: "1px solid var(--rule)" } }, "All (", maxCount, ")"))), /* @__PURE__ */ React.createElement(
+    Collapsible,
     {
-      checked: ordered,
-      onChange: setOrdered,
-      label: "Keep paper order",
-      desc: ordered ? firstUp ? `Takes questions in the order they appear in the paper, starting from Q${firstUp}.` : "Takes questions in the order they appear in the paper." : "Off: picks questions at random."
-    }
-  ), /* @__PURE__ */ React.createElement(
-    Toggle,
-    {
-      checked: !!state.shuffleOptions,
-      onChange: (v) => setState((s) => ({ ...s, shuffleOptions: v })),
-      label: "Shuffle answer options",
-      desc: "Mixes up A\u2013D every time, so you learn the answer rather than its letter. Questions with \u201Call of the above\u201D or similar keep their order."
-    }
-  )), mode === "exam" && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2 flex items-center justify-between", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", null, "Time limit"), /* @__PURE__ */ React.createElement("span", { className: "mono", style: { color: "var(--ink)" } }, timerMins, " min")), /* @__PURE__ */ React.createElement("input", { type: "range", min: 5, max: 180, step: 5, value: timerMins, onChange: (e) => setTimerMins(Number(e.target.value)), className: "w-full", "aria-label": "Time limit in minutes" })), /* @__PURE__ */ React.createElement(
+      title: "Order & options",
+      open: openOrder,
+      onToggle: () => setOpenOrder((v) => !v),
+      summary: `${ordered ? "Paper order" : "Random order"} \xB7 ${state.shuffleOptions ? "Options shuffled" : "Options as in paper"}`
+    },
+    /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5" }, /* @__PURE__ */ React.createElement(
+      Toggle,
+      {
+        checked: ordered,
+        onChange: setOrdered,
+        label: "Keep paper order",
+        desc: ordered ? firstUp ? `Takes questions in the order they appear in the paper, starting from Q${firstUp}.` : "Takes questions in the order they appear in the paper." : "Off: picks questions at random."
+      }
+    ), /* @__PURE__ */ React.createElement(
+      Toggle,
+      {
+        checked: !!state.shuffleOptions,
+        onChange: (v) => setState((s) => ({ ...s, shuffleOptions: v })),
+        label: "Shuffle answer options",
+        desc: "Mixes up A\u2013D every time, so you learn the answer rather than its letter. Questions with \u201Call of the above\u201D or similar keep their order."
+      }
+    ))
+  ), mode === "exam" && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2 flex items-center justify-between", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", null, "Time limit"), /* @__PURE__ */ React.createElement("span", { className: "mono", style: { color: "var(--ink)" } }, timerMins, " min")), /* @__PURE__ */ React.createElement("input", { type: "range", min: 5, max: 180, step: 5, value: timerMins, onChange: (e) => setTimerMins(Number(e.target.value)), className: "w-full", "aria-label": "Time limit in minutes" })), /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: start,

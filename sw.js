@@ -4,7 +4,7 @@
    - Libraries and fonts from the CDNs: cache-first (they never change,
      versions are pinned).
    - AI provider calls (OpenAI / Gemini / Anthropic) are never touched. */
-const CACHE = "omnicbt-v5";
+const CACHE = "omnicbt-v7";
 const APP_FILES = ["./", "./index.html", "./manifest.webmanifest", "./icon.svg", "./icon-192.png", "./icon-512.png", "./apple-touch-icon.png"];
 const CDN_HOSTS = [
   "cdnjs.cloudflare.com", "cdn.jsdelivr.net", "cdn.tailwindcss.com",
