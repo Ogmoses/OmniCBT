@@ -6,6 +6,11 @@
 <title>OmniCBT — Past Questions to CBT</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="OmniCBT">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="theme-color" content="#1F6E5C">
 <meta name="description" content="Turn past-question PDFs into timed computer-based tests (CBT) you can practise offline.">
 
@@ -890,9 +895,7 @@ function SettingsModal({ state, setState, onClose, push }) {
   const [apiKey, setApiKey] = useState(state.apiKey);
   const modelsFor = (p) => p === "openai" ? ["gpt-4o-mini", "gpt-4o"] : p === "anthropic" ? ["claude-sonnet-4-6", "claude-haiku-4-5-20251001"] : ["gemini-3.6-flash", "gemini-2.5-flash"];
   const [provider, setProvider] = useState(state.provider);
-  const [model, setModel] = useState(
-    modelsFor(state.provider).includes(state.model) ? state.model : modelsFor(state.provider)[0]
-  );
+  const [model, setModel] = useState(state.model || modelsFor(state.provider)[0]);
   const [showHelp, setShowHelp] = useState(false);
   const [pagesPerRequest, setPagesPerRequest] = useState(state.pagesPerRequest || 2);
   const [slowMode, setSlowMode] = useState(!!state.slowMode);
@@ -922,7 +925,7 @@ function SettingsModal({ state, setState, onClose, push }) {
   useEffect(() => {
     if (state.apiKey) checkModels(state.provider, state.apiKey);
   }, []);
-  const modelOptions = liveModels ? [.../* @__PURE__ */ new Set([model, ...liveModels])] : modelsFor(provider);
+  const modelOptions = liveModels ? [.../* @__PURE__ */ new Set([model, ...liveModels])] : [.../* @__PURE__ */ new Set([model, ...modelsFor(provider)])];
   const modelConfirmedLive = liveModels && liveModels.includes(model);
   const helpFor = (p) => p === "openai" ? { url: "https://platform.openai.com/api-keys", host: "platform.openai.com", note: "Requires billing set up on your OpenAI account \u2014 usage is billed per request, typically a few cents per PDF." } : p === "anthropic" ? { url: "https://console.anthropic.com/settings/keys", host: "console.anthropic.com", note: "Requires billing set up (no ongoing free tier like Gemini's) \u2014 but a paid key's rate limits are usually far more generous, which can matter a lot for a long document." } : { url: "https://aistudio.google.com/apikey", host: "aistudio.google.com", note: "Free to create, no card required, within Google's daily usage limits \u2014 the easier option to start with." };
   const storageBytes = (() => {
@@ -1118,6 +1121,27 @@ function ResumeModal({ onResume, onDiscard, activeTest }) {
   const remaining = (activeTest == null ? void 0 : activeTest.mode) === "exam" ? fmtTime(activeTest.remainingSeconds) : fmtTime(activeTest.elapsedSeconds || 0);
   return /* @__PURE__ */ React.createElement(Modal, null, /* @__PURE__ */ React.createElement("div", { className: "p-7 text-center" }, /* @__PURE__ */ React.createElement("div", { className: "w-12 h-12 rounded-full mx-auto flex items-center justify-center mb-4", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "history", size: 22 })), /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold mb-1.5" }, "Unfinished test found"), /* @__PURE__ */ React.createElement("p", { className: "text-sm mb-5", style: { color: "var(--ink-soft)" } }, "You have a ", activeTest.mode === "exam" ? "timed exam" : "study session", " in progress \u2014 question ", activeTest.currentIndex + 1, " of ", activeTest.questions.length, ", ", activeTest.mode === "exam" ? "time left" : "time elapsed", " ", remaining, "."), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: onResume, className: "py-2.5 rounded-lg text-sm font-semibold", style: { background: "var(--ink)", color: "var(--paper)" } }, "Resume test"), /* @__PURE__ */ React.createElement("button", { onClick: onDiscard, className: "py-2.5 rounded-lg text-sm font-medium", style: { border: "1px solid var(--rule)", color: "var(--wrong)" } }, "Discard & start new"))));
 }
+function InstallTip() {
+  const KEY = "omnicbt_install_tip_dismissed";
+  const [hidden, setHidden] = useState(() => {
+    try {
+      return localStorage.getItem(KEY) === "1";
+    } catch (e) {
+      return false;
+    }
+  });
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+  const installed = window.navigator.standalone === true || window.matchMedia && window.matchMedia("(display-mode: standalone)").matches;
+  if (!isIOS || installed || hidden) return null;
+  const dismiss = () => {
+    try {
+      localStorage.setItem(KEY, "1");
+    } catch (e) {
+    }
+    setHidden(true);
+  };
+  return /* @__PURE__ */ React.createElement("div", { className: "mb-5 px-4 py-3 rounded-xl flex items-start gap-3 text-[13px] leading-snug", style: { background: "var(--gold-soft)", color: "var(--ink)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "share", size: 16, className: "mt-0.5 shrink-0", style: { color: "var(--gold)" } }), /* @__PURE__ */ React.createElement("span", { className: "flex-1" }, "Add OmniCBT to your Home Screen: tap the ", /* @__PURE__ */ React.createElement("strong", null, "Share"), " button in Safari, then ", /* @__PURE__ */ React.createElement("strong", null, "Add to Home Screen"), "."), /* @__PURE__ */ React.createElement("button", { onClick: dismiss, "aria-label": "Dismiss tip", className: "shrink-0 w-6 h-6 rounded-full flex items-center justify-center hover:opacity-70" }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 13 })));
+}
 function UploadScreen({ state, setState, push }) {
   const [dragOver, setDragOver] = useState(false);
   const [processing, setProcessing] = useState(false);
@@ -1270,7 +1294,7 @@ ${detail}`);
     },
     /* @__PURE__ */ React.createElement(Icon, { name: "file-text", size: 12 }),
     " PDF in \xB7 Exam out"
-  ), /* @__PURE__ */ React.createElement("h1", { className: "serif text-[36px] sm:text-[42px] leading-[1.08] font-bold tracking-tight mb-4" }, "Your past-question PDFs,", /* @__PURE__ */ React.createElement("br", null), "rebuilt as a real CBT."), /* @__PURE__ */ React.createElement("p", { className: "text-[15px] leading-relaxed mb-8", style: { color: "var(--ink-soft)" } }, "Drop in a past paper and ", APP_NAME, " lifts out every question, option, answer key and worked explanation \u2014 then hands you a timed exam hall with a navigation palette, review flags and a marked script at the end. Everything is written to this browser as you go, so a refresh never costs you a session."), !processing ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("h1", { className: "serif text-[36px] sm:text-[42px] leading-[1.08] font-bold tracking-tight mb-4" }, "Your past-question PDFs,", /* @__PURE__ */ React.createElement("br", null), "rebuilt as a real CBT."), /* @__PURE__ */ React.createElement("p", { className: "text-[15px] leading-relaxed mb-8", style: { color: "var(--ink-soft)" } }, "Drop in a past paper and ", APP_NAME, " lifts out every question, option, answer key and worked explanation \u2014 then hands you a timed exam hall with a navigation palette, review flags and a marked script at the end. Everything is written to this browser as you go, so a refresh never costs you a session."), !processing && /* @__PURE__ */ React.createElement(InstallTip, null), !processing ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(
     "div",
     {
       onDragOver: (e) => {
@@ -1711,7 +1735,7 @@ function ResultsScreen({ state, setState, result, push, onExit }) {
 function App() {
   const [state, setState] = useState(() => {
     const loaded = loadState() || defaultState();
-    const RETIRED_MODELS = { "gemini-1.5-flash": "gemini-3.6-flash", "gemini-1.5-pro": "gemini-3.6-flash", "gemini-2.5-flash": "gemini-3.6-flash", "gemini-2.5-pro": "gemini-3.6-flash" };
+    const RETIRED_MODELS = { "gemini-1.5-flash": "gemini-3.6-flash", "gemini-1.5-pro": "gemini-3.6-flash" };
     if (RETIRED_MODELS[loaded.model]) loaded.model = RETIRED_MODELS[loaded.model];
     return loaded;
   });
