@@ -886,6 +886,176 @@ function Modal({ children, onClose, wide }) {
     if (e.target === e.currentTarget) onClose && onClose();
   } }, /* @__PURE__ */ React.createElement("div", { role: "dialog", "aria-modal": "true", className: `fade-up card rounded-2xl shadow-2xl w-full ${wide ? "max-w-2xl" : "max-w-md"} max-h-[88vh] overflow-y-auto scrollthin` }, children));
 }
+function SettingsModal({ state, setState, onClose, push }) {
+  const [apiKey, setApiKey] = useState(state.apiKey);
+  const modelsFor = (p) => p === "openai" ? ["gpt-4o-mini", "gpt-4o"] : p === "anthropic" ? ["claude-sonnet-4-6", "claude-haiku-4-5-20251001"] : ["gemini-3.6-flash", "gemini-2.5-flash"];
+  const [provider, setProvider] = useState(state.provider);
+  const [model, setModel] = useState(
+    modelsFor(state.provider).includes(state.model) ? state.model : modelsFor(state.provider)[0]
+  );
+  const [showHelp, setShowHelp] = useState(false);
+  const [pagesPerRequest, setPagesPerRequest] = useState(state.pagesPerRequest || 2);
+  const [slowMode, setSlowMode] = useState(!!state.slowMode);
+  const [sendPageImages, setSendPageImages] = useState(!!state.sendPageImages);
+  const [confirmWipe, setConfirmWipe] = useState(false);
+  const [liveModels, setLiveModels] = useState(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState("");
+  const checkModels = async (p, key) => {
+    if (!key) {
+      setModelsError("Add your API key first, then check.");
+      return;
+    }
+    setModelsLoading(true);
+    setModelsError("");
+    setLiveModels(null);
+    try {
+      const list = await fetchAvailableModels(p, key);
+      if (list.length === 0) throw new Error("No usable models came back.");
+      setLiveModels(list);
+    } catch (e) {
+      setModelsError(e.message || "Couldn't check right now.");
+    } finally {
+      setModelsLoading(false);
+    }
+  };
+  useEffect(() => {
+    if (state.apiKey) checkModels(state.provider, state.apiKey);
+  }, []);
+  const modelOptions = liveModels ? [.../* @__PURE__ */ new Set([model, ...liveModels])] : modelsFor(provider);
+  const modelConfirmedLive = liveModels && liveModels.includes(model);
+  const helpFor = (p) => p === "openai" ? { url: "https://platform.openai.com/api-keys", host: "platform.openai.com", note: "Requires billing set up on your OpenAI account \u2014 usage is billed per request, typically a few cents per PDF." } : p === "anthropic" ? { url: "https://console.anthropic.com/settings/keys", host: "console.anthropic.com", note: "Requires billing set up (no ongoing free tier like Gemini's) \u2014 but a paid key's rate limits are usually far more generous, which can matter a lot for a long document." } : { url: "https://aistudio.google.com/apikey", host: "aistudio.google.com", note: "Free to create, no card required, within Google's daily usage limits \u2014 the easier option to start with." };
+  const storageBytes = (() => {
+    try {
+      return new Blob([localStorage.getItem(STORAGE_KEY) || ""]).size;
+    } catch (e) {
+      return 0;
+    }
+  })();
+  const storageLabel = storageBytes > 1024 ? `${(storageBytes / 1024).toFixed(1)} KB` : `${storageBytes} B`;
+  const save = () => {
+    const m = model || modelOptions[0];
+    setState((s) => ({ ...s, apiKey: apiKey.trim(), provider, model: m, pagesPerRequest: Number(pagesPerRequest), slowMode, sendPageImages }));
+    push("Settings saved");
+    onClose();
+  };
+  const resetDefaults = () => {
+    setPagesPerRequest(2);
+    setSlowMode(false);
+    setSendPageImages(false);
+    push("Extraction settings reset to defaults");
+  };
+  const wipeAll = () => {
+    localStorage.removeItem(STORAGE_KEY);
+    setState(defaultState());
+    document.documentElement.setAttribute("data-theme", "light");
+    setConfirmWipe(false);
+    onClose();
+    push("All local data wiped");
+  };
+  return /* @__PURE__ */ React.createElement(Modal, { onClose }, /* @__PURE__ */ React.createElement("div", { className: "p-6 pb-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mb-1" }, /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold" }, "API & extraction settings"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, className: "w-8 h-8 rounded-full flex items-center justify-center hover:opacity-70 shrink-0", "aria-label": "Close" }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 16 }))), /* @__PURE__ */ React.createElement("p", { className: "text-sm mb-5", style: { color: "var(--ink-soft)" } }, "Calls ", provider === "openai" ? "OpenAI" : provider === "anthropic" ? "Anthropic (Claude)" : "Google AI Studio", " from this tab. The key stays in localStorage on this device."), /* @__PURE__ */ React.createElement("div", { className: "mb-4" }, /* @__PURE__ */ React.createElement("label", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, "Provider"), /* @__PURE__ */ React.createElement("div", { className: "flex gap-2 mt-2" }, ["openai", "gemini", "anthropic"].map((p) => /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      key: p,
+      onClick: () => {
+        setProvider(p);
+        setModel(modelsFor(p)[0]);
+        setLiveModels(null);
+        setModelsError("");
+        if (apiKey) checkModels(p, apiKey);
+      },
+      className: "flex-1 px-3 py-2 rounded-lg text-sm font-medium transition",
+      style: provider === p ? { background: "var(--ink)", color: "var(--paper)" } : { border: "1px solid var(--rule)" }
+    },
+    p === "openai" ? "OpenAI" : p === "anthropic" ? "Claude" : "Google Gemini"
+  )))), /* @__PURE__ */ React.createElement("div", { className: "mb-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between" }, /* @__PURE__ */ React.createElement("label", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, "Model"), /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      type: "button",
+      onClick: () => checkModels(provider, apiKey),
+      disabled: modelsLoading,
+      className: "text-[11px] font-medium flex items-center gap-1 hover:opacity-70 disabled:opacity-50",
+      style: { color: "var(--gold)" }
+    },
+    /* @__PURE__ */ React.createElement(Icon, { name: modelsLoading ? "loader-2" : "refresh-cw", size: 11, className: modelsLoading ? "animate-spin" : "" }),
+    modelsLoading ? "Checking..." : "Check what's available"
+  )), /* @__PURE__ */ React.createElement(
+    "select",
+    {
+      value: model,
+      onChange: (e) => setModel(e.target.value),
+      className: "mt-2 w-full px-3 py-2.5 rounded-lg text-sm bg-transparent",
+      style: { border: "1px solid var(--rule)" }
+    },
+    modelOptions.map((m) => /* @__PURE__ */ React.createElement("option", { key: m, value: m }, m))
+  ), liveModels ? modelConfirmedLive ? /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--correct)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "check-circle-2", size: 11 }), " Confirmed live from ", provider === "openai" ? "OpenAI" : "Google", " \u2014 this model definitely exists right now.") : /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 11 }), " This model didn't show up in your account's live list \u2014 it may still work (some models don't always list), or your key may not have access to it yet. Your choice is kept either way.") : modelsError ? /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--wrong)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 11 }), " ", modelsError, " Showing our best guess below \u2014 check again once your key is in.") : /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, "Showing common defaults \u2014 add your key below and check to see what's actually live.")), /* @__PURE__ */ React.createElement("div", { className: "mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5" }, /* @__PURE__ */ React.createElement("label", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, provider === "openai" ? "OpenAI API key" : provider === "anthropic" ? "Claude API key" : "Gemini API key"), /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      type: "button",
+      onClick: () => setShowHelp((v) => !v),
+      "aria-label": "What is this?",
+      className: "w-4 h-4 rounded-full flex items-center justify-center shrink-0 transition hover:opacity-70",
+      style: { color: showHelp ? "var(--gold)" : "var(--ink-soft)" }
+    },
+    /* @__PURE__ */ React.createElement(Icon, { name: "circle-help", size: 14 })
+  )), showHelp && /* @__PURE__ */ React.createElement("div", { className: "mt-2 mb-2.5 px-3 py-2.5 rounded-lg text-[12.5px] leading-relaxed", style: { background: "var(--gold-soft)", color: "var(--ink)" } }, "Don't have a key yet? Get one free at", " ", /* @__PURE__ */ React.createElement("a", { href: helpFor(provider).url, target: "_blank", rel: "noopener noreferrer", className: "font-semibold underline" }, helpFor(provider).host), ".", " ", helpFor(provider).note), /* @__PURE__ */ React.createElement(
+    "input",
+    {
+      type: "password",
+      value: apiKey,
+      onChange: (e) => setApiKey(e.target.value),
+      onBlur: () => {
+        if (apiKey && !liveModels) checkModels(provider, apiKey);
+      },
+      placeholder: provider === "openai" ? "sk-..." : provider === "anthropic" ? "sk-ant-..." : "AIza...",
+      className: "mt-2 w-full px-3 py-2.5 rounded-lg text-sm mono bg-transparent",
+      style: { border: "1px solid var(--rule)" }
+    }
+  )), /* @__PURE__ */ React.createElement("div", { className: "mb-2 pt-4", style: { borderTop: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("div", { className: "serif font-bold text-[15px] mb-0.5" }, "Reading settings"), /* @__PURE__ */ React.createElement("p", { className: "text-xs mb-4", style: { color: "var(--ink-soft)" } }, "How the app works through your PDF.")), /* @__PURE__ */ React.createElement("div", { className: "mb-1.5" }, /* @__PURE__ */ React.createElement("label", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, "How many pages to read at once"), /* @__PURE__ */ React.createElement(
+    "select",
+    {
+      value: pagesPerRequest,
+      onChange: (e) => setPagesPerRequest(Number(e.target.value)),
+      className: "mt-2 w-full px-3 py-2.5 rounded-lg text-sm bg-transparent",
+      style: { border: "1px solid var(--rule)" }
+    },
+    [1, 2, 4, 6, 10, 20].map((n) => /* @__PURE__ */ React.createElement("option", { key: n, value: n }, n, " page", n > 1 ? "s" : ""))
+  ), /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, "The app sends your PDF to the AI in small groups of pages instead of all at once. A lower number is slower overall, but if one group has a problem, only that small group is affected \u2014 not the whole document.")), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl p-4 mt-4 flex items-start gap-3", style: { background: "var(--gold-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "image", size: 15, className: "mt-0.5 shrink-0", style: { color: "var(--gold)" } }), /* @__PURE__ */ React.createElement("span", { className: "text-xs leading-relaxed", style: { color: "var(--ink)" } }, /* @__PURE__ */ React.createElement("strong", null, "Diagrams are handled automatically."), " The app reads text first and flags questions that genuinely need a picture, then goes back for just those specific pages \u2014 never the whole document, and never a page that looks like an answer key.")), /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      type: "button",
+      onClick: () => setSendPageImages((v) => !v),
+      className: "w-full text-left rounded-xl p-4 mt-3 flex items-start gap-3 transition",
+      style: { border: "1px solid var(--rule)" }
+    },
+    /* @__PURE__ */ React.createElement(
+      "span",
+      {
+        className: "w-5 h-5 rounded-md flex items-center justify-center shrink-0 mt-0.5",
+        style: sendPageImages ? { background: "var(--gold)", color: "#fff" } : { border: "1px solid var(--rule)" }
+      },
+      sendPageImages && /* @__PURE__ */ React.createElement(Icon, { name: "check", size: 13, strokeWidth: 3 })
+    ),
+    /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 font-semibold text-[14px]" }, /* @__PURE__ */ React.createElement(Icon, { name: "eye", size: 14 }), " Also send page images to the AI"), /* @__PURE__ */ React.createElement("span", { className: "block text-xs mt-1 leading-relaxed", style: { color: "var(--ink-soft)" } }, "Off by default on purpose \u2014 ", /* @__PURE__ */ React.createElement("strong", null, "in direct side-by-side testing on real documents, text-only came out both faster and more accurate"), " than sending images, likely because image requests are far heavier and more likely to hit your API key's rate or size limits, causing more pages to fail. Only turn this on if a specific PDF's text-only result comes out clearly wrong, and expect it to be noticeably slower."))
+  ), /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      type: "button",
+      onClick: () => setSlowMode((v) => !v),
+      className: "w-full text-left rounded-xl p-4 mt-3 flex items-start gap-3 transition",
+      style: { border: "1px solid var(--rule)" }
+    },
+    /* @__PURE__ */ React.createElement(
+      "span",
+      {
+        className: "w-5 h-5 rounded-md flex items-center justify-center shrink-0 mt-0.5",
+        style: slowMode ? { background: "var(--gold)", color: "#fff" } : { border: "1px solid var(--rule)" }
+      },
+      slowMode && /* @__PURE__ */ React.createElement(Icon, { name: "check", size: 13, strokeWidth: 3 })
+    ),
+    /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 font-semibold text-[14px]" }, /* @__PURE__ */ React.createElement(Icon, { name: "turtle", size: 14 }), " Go easy on rate limits"), /* @__PURE__ */ React.createElement("span", { className: "block text-xs mt-1 leading-relaxed", style: { color: "var(--ink-soft)" } }, "Free API keys usually only allow a small number of requests per minute. Turn this on if a long PDF keeps skipping lots of pages \u2014 it reads one small group at a time with real pauses, instead of several at once."))
+  ), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl p-4 mt-4 flex items-center justify-between flex-wrap gap-2", style: { border: "1px dashed var(--rule)" } }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 text-xs", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "hard-drive", size: 13 }), " ", storageLabel, " saved on this device"), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: resetDefaults, className: "flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "settings", size: 12 }), " Reset defaults"), !confirmWipe ? /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmWipe(true), className: "flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg", style: { background: "var(--wrong)", color: "#fff" } }, /* @__PURE__ */ React.createElement(Icon, { name: "trash-2", size: 12 }), " Wipe all data") : /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5" }, /* @__PURE__ */ React.createElement("span", { className: "text-xs", style: { color: "var(--wrong)" } }, "Sure?"), /* @__PURE__ */ React.createElement("button", { onClick: wipeAll, className: "text-xs font-semibold px-2.5 py-1.5 rounded-lg", style: { background: "var(--wrong)", color: "#fff" } }, "Yes, wipe"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmWipe(false), className: "text-xs px-2.5 py-1.5 rounded-lg", style: { border: "1px solid var(--rule)" } }, "Cancel"))))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-end gap-2 px-6 py-4", style: { borderTop: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("button", { onClick: onClose, className: "px-4 py-2.5 rounded-lg text-sm font-medium", style: { color: "var(--ink-soft)" } }, "Cancel"), /* @__PURE__ */ React.createElement("button", { onClick: save, className: "px-6 py-2.5 rounded-lg text-sm font-semibold transition hover:opacity-90", style: { background: "var(--gold)", color: "#fff" } }, "Save settings")));
+}
 const inputStyle = { border: "1px solid var(--rule)", background: "var(--paper)", color: "var(--ink)" };
 function Field({ label, children }) {
   return /* @__PURE__ */ React.createElement("label", { className: "block mb-3" }, /* @__PURE__ */ React.createElement("span", { className: "block text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink-soft)" } }, label), children);
