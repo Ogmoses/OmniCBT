@@ -9,6 +9,12 @@ Upload a PDF → an AI model (OpenAI, Gemini or Claude, using **your own API key
 Open `index.html` (or host the folder on any static host — GitHub Pages, Netlify, etc.), click **Set API Key**, then drop in a PDF.
 
 - **Scanned PDFs** are detected automatically and read from page images instead of text.
+- **Library** lists every paper you've extracted, with progress, rename, export and delete — no need to hit "Upload another" to find one.
+- **Studying a paper in slices.** A question counts as *studied* once you answer it in a finished test (skipped ones stay new). On the setup screen choose **New only** to carry on with what's left, switch on **Keep paper order** to go through the paper in sequence (e.g. 20 today, then 15, then the rest), or pick **Due for review** / **Got wrong**.
+- **Shuffle answer options** re-mixes A–D every time you practise. Questions that say "all of the above", "both A and B", or whose explanation names a letter keep their original order.
+- **Retry missed** on the results page re-sits only what you got wrong or skipped.
+- **Spaced review:** questions you get right come back after 1, 3, 7, then 14 days; a wrong answer comes back straight away.
+- **Progress** screen: score trend, weak topics per paper (with a one-tap *Practise*), time per question, and what's due for review.
 - **Review & fix** (on the question-bank screen) lets you search every extracted question, spot ones that look wrong, and edit text, options, the correct answer or the explanation. In Study mode and on the results page there is also a **Fix this question** button. Fixes are saved with the paper.
 - **Export / Import** a paper as a `.omnicbt.json` file to back it up or move it to another device.
 - **Keyboard** (during a test): `A`–`E` or `1`–`5` answer · `←` `→` (or `P` `N`) move · `F` flag.

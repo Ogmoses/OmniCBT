@@ -268,7 +268,7 @@ function loadState() {
   }
 }
 function saveState(state) {
-  const { savedBanks, bank, ...light } = state;
+  const { savedBanks, bank, qstats, ...light } = state;
   const toSave = window.__idbOk ? light : state;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
@@ -289,6 +289,8 @@ function defaultState() {
     theme: "light",
     bank: null,
     savedBanks: [],
+    qstats: {},
+    shuffleOptions: false,
     history: [],
     activeTest: null
   };
@@ -312,10 +314,12 @@ function refreshBankMeta(bank) {
 }
 function applyQuestionEdit(setState, updated) {
   setState((s) => {
-    const swap = (list) => (list || []).map((x) => x.id === updated.id ? updated : x);
-    const bank = s.bank ? refreshBankMeta({ ...s.bank, questions: swap(s.bank.questions) }) : s.bank;
+    const bankQ = toBankQuestion(updated);
+    const swapBank = (list) => (list || []).map((x) => x.id === bankQ.id ? bankQ : x);
+    const swapTest = (list) => (list || []).map((x) => x.id === updated.id ? updated : x);
+    const bank = s.bank ? refreshBankMeta({ ...s.bank, questions: swapBank(s.bank.questions) }) : s.bank;
     const savedBanks = (s.savedBanks || []).map((e) => bank && bank.savedId && e.id === bank.savedId ? { ...e, bank: { ...bank } } : e);
-    const activeTest = s.activeTest ? { ...s.activeTest, questions: swap(s.activeTest.questions) } : s.activeTest;
+    const activeTest = s.activeTest ? { ...s.activeTest, questions: swapTest(s.activeTest.questions) } : s.activeTest;
     return { ...s, bank, savedBanks, activeTest };
   });
 }
@@ -353,6 +357,141 @@ function exportBank(bank, name) {
   const { savedId, ...clean } = bank;
   const base = (name || bank.title || "omnicbt-questions").replace(/\.pdf$/i, "").replace(/[^\w\- ]+/g, "").trim().slice(0, 60) || "omnicbt-questions";
   downloadJSON(base + ".omnicbt.json", { app: "OmniCBT", version: 1, bank: clean });
+}
+const DAY_MS = 864e5;
+const SR_DAYS = [0, 0, 1, 3, 7, 14];
+function paperKeyOf(bank) {
+  return bank && bank.savedId || "sample";
+}
+function annotateQuestions(bank, qs) {
+  const pk = paperKeyOf(bank);
+  return qs.map((q) => ({ ...q, sk: `${pk}:${q.id}`, paperId: pk }));
+}
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec));
+  return sec < 60 ? `${sec}s` : fmtTime(sec);
+}
+function canShuffleOptions(q) {
+  const opts = q.options || [];
+  if (opts.length < 3) return false;
+  if (!opts.some((o) => o.label === q.correctOption)) return false;
+  const texts = opts.map((o) => String(o.text || "")).join(" ");
+  if (/\b(all|none|neither|both|any)\s+of\s+(the\s+)?(above|these|them|those)\b/i.test(texts)) return false;
+  if (/\b(both|either)\s+\(?[A-E]\)?\s*(and|or|&)\s*\(?[A-E]\)?\b/i.test(texts)) return false;
+  if (/\babove\b|\bbelow\b/i.test(texts)) return false;
+  const prose = `${q.explanation || ""} ${q.questionText || ""}`;
+  if (/\b(option|answer|choice|alternative)s?\s*\(?[A-E]\b/i.test(prose)) return false;
+  if (/\(\s*[A-E]\s*\)/.test(String(q.explanation || ""))) return false;
+  if (/\b[A-E]\s+is\s+(the\s+)?(correct|right|answer)\b/i.test(prose)) return false;
+  return true;
+}
+function shuffleQuestionOptions(q) {
+  if (!canShuffleOptions(q)) return q;
+  const labels = q.options.map((o) => o.label);
+  const order = shuffle(q.options.map((_, i) => i));
+  const options = order.map((idx, pos) => ({ ...q.options[idx], label: labels[pos], orig: q.options[idx].label }));
+  const right = options.find((o) => o.orig === q.correctOption);
+  return { ...q, options, correctOption: right ? right.label : q.correctOption };
+}
+function unshuffleQ(q) {
+  if (!(q.options || []).some((o) => o.orig)) return q;
+  const cur = q.options.find((o) => o.label === q.correctOption);
+  const options = q.options.map(({ orig, ...o }) => ({ ...o, label: orig || o.label })).sort((a, b) => String(a.label).localeCompare(String(b.label)));
+  return { ...q, options, correctOption: cur && cur.orig ? cur.orig : q.correctOption };
+}
+function toBankQuestion(q) {
+  const { sk, paperId, ...rest } = unshuffleQ(q);
+  return rest;
+}
+function makeTest({ questions, mode, config }) {
+  const qs = questions.map(unshuffleQ).map((q) => config.shuffleOptions ? shuffleQuestionOptions(q) : q);
+  return {
+    id: uid(),
+    status: "IN_PROGRESS",
+    mode,
+    config,
+    questions: qs,
+    answers: {},
+    flagged: [],
+    qTimes: {},
+    currentIndex: 0,
+    remainingSeconds: mode === "exam" ? config.timerMins * 60 : 0,
+    elapsedSeconds: 0,
+    lastTickAt: Date.now(),
+    startedAt: Date.now(),
+    submittedAt: null
+  };
+}
+function recordTestStats(prev, t) {
+  const next = { ...prev };
+  const now = Date.now();
+  (t.questions || []).forEach((q) => {
+    if (!q.sk) return;
+    const a = t.answers[q.id];
+    if (a === void 0) return;
+    const right = a === q.correctOption;
+    const old = next[q.sk] || { sk: q.sk, paperId: q.paperId, qid: q.id, seen: 0, correct: 0, box: 1, time: 0, timeN: 0, firstAt: now };
+    const box = right ? Math.min(5, (old.box || 1) + 1) : 1;
+    const secs = (t.qTimes || {})[q.id] || 0;
+    next[q.sk] = {
+      ...old,
+      subject: q.subject,
+      year: q.year,
+      seen: old.seen + 1,
+      correct: old.correct + (right ? 1 : 0),
+      lastCorrect: right,
+      lastAt: now,
+      box,
+      due: right ? now + SR_DAYS[box] * DAY_MS : now,
+      time: (old.time || 0) + secs,
+      timeN: (old.timeN || 0) + (secs >= 1 ? 1 : 0)
+    };
+  });
+  return next;
+}
+function paperProgress(bank, qstats) {
+  const pk = paperKeyOf(bank), now = Date.now();
+  let studied = 0, due = 0, wrong = 0, seen = 0, correct = 0;
+  const qs = bank && bank.questions || [];
+  qs.forEach((q) => {
+    const st = (qstats || {})[`${pk}:${q.id}`];
+    if (st && st.seen > 0) {
+      studied++;
+      seen += st.seen;
+      correct += st.correct;
+      if (st.due <= now) due++;
+      if (st.lastCorrect === false) wrong++;
+    }
+  });
+  return { total: qs.length, studied, fresh: qs.length - studied, due, wrong, accuracy: seen ? Math.round(correct / seen * 100) : null };
+}
+function renamePaper(setState, id, title) {
+  const t = String(title || "").trim();
+  if (!t) return;
+  setState((s) => ({
+    ...s,
+    savedBanks: (s.savedBanks || []).map((e) => e.id === id ? { ...e, bank: { ...e.bank, title: t } } : e),
+    bank: s.bank && (id ? s.bank.savedId === id : !s.bank.savedId) ? { ...s.bank, title: t } : s.bank
+  }));
+}
+function dropStatsFor(qstats, paperId) {
+  const out = {};
+  Object.entries(qstats || {}).forEach(([k, v]) => {
+    if (!k.startsWith(paperId + ":")) out[k] = v;
+  });
+  return out;
+}
+function deletePaper(setState, id) {
+  setState((s) => ({
+    ...s,
+    savedBanks: (s.savedBanks || []).filter((e) => e.id !== id),
+    qstats: dropStatsFor(s.qstats, id),
+    bank: s.bank && s.bank.savedId === id ? null : s.bank
+  }));
+}
+function resetPaperProgress(setState, bank) {
+  const pk = paperKeyOf(bank);
+  setState((s) => ({ ...s, qstats: dropStatsFor(s.qstats, pk) }));
 }
 function timeAgo(ts) {
   const s = Math.floor((Date.now() - ts) / 1e3);
@@ -553,9 +692,11 @@ ${p.text}`).join("\n\n") }
   if (sendImages) pages.forEach((p) => {
     if (p.image) parts.push({ inline_data: { mime_type: "image/jpeg", data: p.image.split(",")[1] } });
   });
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${apiKey}`, {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    // Key goes in a header, not the web address, so it doesn't end up in
+    // browser history or server logs.
+    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
     body: JSON.stringify({
       contents: [{ role: "user", parts }],
       generationConfig: { response_mime_type: "application/json", maxOutputTokens: 16e3 }
@@ -631,7 +772,7 @@ async function fetchAvailableModels(provider, apiKey) {
     const data = await res.json();
     return (data.data || []).map((m) => m.id).sort();
   } else {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${apiKey}`);
+    const res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", { headers: { "x-goog-api-key": apiKey } });
     if (!res.ok) throw new Error(`Couldn't list Gemini models (${res.status}).`);
     const data = await res.json();
     return (data.models || []).filter((m) => (m.supportedGenerationMethods || []).includes("generateContent") && m.name.includes("gemini")).map((m) => m.name.replace(/^models\//, "")).sort();
@@ -851,7 +992,7 @@ function smartChunk(pages, targetSize) {
   if (current.length) groups.push(current);
   return groups;
 }
-function Header({ state, setState, onOpenSettings, autosaveTick }) {
+function Header({ state, setState, onOpenSettings, autosaveTick, view, onNav }) {
   const apiReady = !!state.apiKey;
   const toggleTheme = () => {
     const next = state.theme === "dark" ? "light" : "dark";
@@ -867,6 +1008,18 @@ function Header({ state, setState, onOpenSettings, autosaveTick }) {
     },
     /* @__PURE__ */ React.createElement(Icon, { name: apiReady ? "shield-check" : "shield-alert", size: 12 }),
     apiReady ? "API Ready" : "Set API Key"
+  ))), !(state.activeTest && state.activeTest.status === "IN_PROGRESS") && /* @__PURE__ */ React.createElement("nav", { className: "max-w-6xl mx-auto px-5 pb-2.5 flex items-center gap-1.5", "aria-label": "Main" }, [["home", "Study", "graduation-cap"], ["library", "Library", "library"], ["progress", "Progress", "bar-chart-3"]].map(([id, label, icon]) => /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      key: id,
+      onClick: () => onNav(id),
+      "aria-current": view === id ? "page" : void 0,
+      className: "flex items-center gap-1.5 text-[12px] font-semibold px-3 py-1.5 rounded-full transition",
+      style: view === id ? { background: "var(--ink)", color: "var(--paper)" } : { border: "1px solid var(--rule)", color: "var(--ink-soft)" }
+    },
+    /* @__PURE__ */ React.createElement(Icon, { name: icon, size: 12 }),
+    " ",
+    label
   ))));
 }
 const modalStack = [];
@@ -956,7 +1109,7 @@ function SettingsModal({ state, setState, onClose, push }) {
     onClose();
     push("All local data wiped");
   };
-  return /* @__PURE__ */ React.createElement(Modal, { onClose }, /* @__PURE__ */ React.createElement("div", { className: "p-6 pb-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mb-1" }, /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold" }, "API & extraction settings"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, className: "w-8 h-8 rounded-full flex items-center justify-center hover:opacity-70 shrink-0", "aria-label": "Close" }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 16 }))), /* @__PURE__ */ React.createElement("p", { className: "text-sm mb-5", style: { color: "var(--ink-soft)" } }, "Calls ", provider === "openai" ? "OpenAI" : provider === "anthropic" ? "Anthropic (Claude)" : "Google AI Studio", " from this tab. The key stays in localStorage on this device."), /* @__PURE__ */ React.createElement("div", { className: "mb-4" }, /* @__PURE__ */ React.createElement("label", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, "Provider"), /* @__PURE__ */ React.createElement("div", { className: "flex gap-2 mt-2" }, ["openai", "gemini", "anthropic"].map((p) => /* @__PURE__ */ React.createElement(
+  return /* @__PURE__ */ React.createElement(Modal, { onClose }, /* @__PURE__ */ React.createElement("div", { className: "p-6 pb-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mb-1" }, /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold" }, "API & extraction settings"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, className: "w-8 h-8 rounded-full flex items-center justify-center hover:opacity-70 shrink-0", "aria-label": "Close" }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 16 }))), /* @__PURE__ */ React.createElement("p", { className: "text-sm mb-5", style: { color: "var(--ink-soft)" } }, "Calls ", provider === "openai" ? "OpenAI" : provider === "anthropic" ? "Anthropic (Claude)" : "Google AI Studio", " from this tab. The key stays on this device and is sent only to that provider."), /* @__PURE__ */ React.createElement("p", { className: "text-xs mb-5 px-3 py-2.5 rounded-lg leading-relaxed", style: { background: "var(--paper)", border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("strong", { style: { color: "var(--ink)" } }, "Stay safe:"), " create a key just for this app and set a spending limit with your provider. On a shared or public device, use ", /* @__PURE__ */ React.createElement("em", null, "Wipe all data"), " below when you're done."), /* @__PURE__ */ React.createElement("div", { className: "mb-4" }, /* @__PURE__ */ React.createElement("label", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, "Provider"), /* @__PURE__ */ React.createElement("div", { className: "flex gap-2 mt-2" }, ["openai", "gemini", "anthropic"].map((p) => /* @__PURE__ */ React.createElement(
     "button",
     {
       key: p,
@@ -1283,7 +1436,7 @@ ${detail}`);
     }
   };
   const deleteSavedBank = (id) => {
-    setState((s) => ({ ...s, savedBanks: (s.savedBanks || []).filter((e) => e.id !== id) }));
+    deletePaper(setState, id);
     setConfirmDeleteId(null);
   };
   return /* @__PURE__ */ React.createElement("div", { className: "max-w-xl mx-auto px-5 py-12 fade-up" }, /* @__PURE__ */ React.createElement(
@@ -1362,49 +1515,131 @@ function ChipMultiSelect({ options, selected, onChange, icon }) {
     );
   }));
 }
-function ConfiguratorScreen({ state, setState, push }) {
+function Toggle({ checked, onChange, label, desc }) {
+  return /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      type: "button",
+      role: "switch",
+      "aria-checked": checked,
+      onClick: () => onChange(!checked),
+      className: "w-full flex items-start gap-3 text-left rounded-xl p-3.5 transition",
+      style: { border: "1px solid var(--rule)" }
+    },
+    /* @__PURE__ */ React.createElement("span", { className: "mt-0.5 w-9 h-5 rounded-full relative shrink-0 transition", style: { background: checked ? "var(--gold)" : "var(--rule)" } }, /* @__PURE__ */ React.createElement("span", { className: "absolute top-0.5 w-4 h-4 rounded-full bg-white transition-all", style: { left: checked ? 18 : 2 } })),
+    /* @__PURE__ */ React.createElement("span", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("span", { className: "block text-sm font-semibold" }, label), /* @__PURE__ */ React.createElement("span", { className: "block text-xs mt-0.5", style: { color: "var(--ink-soft)" } }, desc))
+  );
+}
+function RenameModal({ title, onSave, onClose }) {
+  const [value, setValue] = useState(title || "");
+  const submit = () => {
+    if (value.trim()) onSave(value.trim());
+  };
+  return /* @__PURE__ */ React.createElement(Modal, { onClose }, /* @__PURE__ */ React.createElement("div", { className: "p-6" }, /* @__PURE__ */ React.createElement("h3", { className: "serif text-lg font-semibold mb-3" }, "Rename paper"), /* @__PURE__ */ React.createElement(
+    "input",
+    {
+      autoFocus: true,
+      value,
+      onChange: (e) => setValue(e.target.value),
+      onKeyDown: (e) => {
+        if (e.key === "Enter") submit();
+      },
+      "aria-label": "Paper name",
+      maxLength: 120,
+      className: "w-full rounded-lg px-3 py-2.5 text-sm",
+      style: inputStyle
+    }
+  ), /* @__PURE__ */ React.createElement("div", { className: "flex justify-end gap-2 mt-4" }, /* @__PURE__ */ React.createElement("button", { onClick: onClose, className: "px-4 py-2 rounded-lg text-sm font-medium", style: { border: "1px solid var(--rule)" } }, "Cancel"), /* @__PURE__ */ React.createElement("button", { onClick: submit, disabled: !value.trim(), className: "px-4 py-2 rounded-lg text-sm font-semibold disabled:opacity-40", style: { background: "var(--ink)", color: "var(--paper)" } }, "Save"))));
+}
+function ConfiguratorScreen({ state, setState, push, preset }) {
   const bank = state.bank;
-  const [subjects, setSubjects] = useState(["All"]);
+  const qstats = state.qstats || {};
+  const pk = paperKeyOf(bank);
+  const progress = useMemo(() => paperProgress(bank, qstats), [bank, qstats]);
+  const initialPool = preset && preset.pool || (progress.studied > 0 && progress.fresh > 0 ? "new" : "all");
+  const [subjects, setSubjects] = useState(preset && preset.subjects ? preset.subjects : ["All"]);
   const [years, setYears] = useState(["All"]);
   const [mode, setMode] = useState("exam");
+  const [pool, setPool] = useState(initialPool);
+  const [ordered, setOrdered] = useState(preset && preset.ordered !== void 0 ? preset.ordered : initialPool === "new" && progress.studied > 0);
   const [count, setCount] = useState(10);
   const [timerMins, setTimerMins] = useState(10);
   const [showReview, setShowReview] = useState(false);
-  const matched = useMemo(() => filterQuestions(bank, subjects, years), [bank, subjects, years]);
+  const [renaming, setRenaming] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const statOf = (q) => qstats[`${pk}:${q.id}`];
+  const now = Date.now();
+  const inPool = (q, p) => {
+    const st = statOf(q);
+    if (p === "new") return !st || !st.seen;
+    if (p === "due") return !!st && st.seen > 0 && st.due <= now;
+    if (p === "wrong") return !!st && st.seen > 0 && st.lastCorrect === false;
+    return true;
+  };
+  const base = useMemo(() => filterQuestions(bank, subjects, years), [bank, subjects, years]);
+  const counts = {
+    all: base.length,
+    new: base.filter((q) => inPool(q, "new")).length,
+    due: base.filter((q) => inPool(q, "due")).length,
+    wrong: base.filter((q) => inPool(q, "wrong")).length
+  };
+  const matched = useMemo(() => base.filter((q) => inPool(q, pool)), [base, pool, qstats]);
   const maxCount = matched.length;
   useEffect(() => {
     const n = Math.min(count, Math.max(1, maxCount));
     setCount(n);
     setTimerMins(Math.max(5, n * 1));
   }, [maxCount]);
+  const pickQuestions = () => {
+    if (!ordered) return shuffle(matched).slice(0, count);
+    const list = pool === "due" ? matched.slice().sort((a, b) => (statOf(a).due || 0) - (statOf(b).due || 0)) : matched;
+    return list.slice(0, count);
+  };
+  const firstUp = ordered && maxCount > 0 ? bank.questions.indexOf(pickQuestions()[0]) + 1 : 0;
   const start = () => {
     if (maxCount === 0) {
       push("No questions match this filter");
       return;
     }
-    const chosen = shuffle(matched).slice(0, count);
-    const activeTest = {
-      id: uid(),
-      status: "IN_PROGRESS",
-      mode,
-      config: { subjects, years, count, timerMins },
-      questions: chosen,
-      answers: {},
-      flagged: [],
-      currentIndex: 0,
-      remainingSeconds: mode === "exam" ? timerMins * 60 : 0,
-      elapsedSeconds: 0,
-      lastTickAt: Date.now(),
-      startedAt: Date.now(),
-      submittedAt: null
-    };
-    setState((s) => ({ ...s, activeTest }));
+    const chosen = pickQuestions();
+    const config = { subjects, years, count: chosen.length, timerMins, pool, ordered, shuffleOptions: !!state.shuffleOptions };
+    setState((s) => ({ ...s, activeTest: makeTest({ questions: annotateQuestions(bank, chosen), mode, config }) }));
   };
-  return /* @__PURE__ */ React.createElement("div", { className: "max-w-3xl mx-auto px-5 py-10 fade-up" }, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 mb-6" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-4 flex-wrap" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs uppercase tracking-wide font-semibold", style: { color: "var(--gold)" } }, "Question bank ready"), /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold mt-1" }, bank.title)), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 flex-wrap" }, /* @__PURE__ */ React.createElement("button", { onClick: () => setShowReview(true), className: "text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "list-checks", size: 12 }), " Review & fix"), /* @__PURE__ */ React.createElement("button", { onClick: () => exportBank(bank), className: "text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "download", size: 12 }), " Export"), /* @__PURE__ */ React.createElement("button", { onClick: () => setState((s) => ({ ...s, bank: null })), className: "text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "rotate-ccw", size: 12 }), " Upload another"))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-3 gap-3 mt-5" }, [
-    ["Total questions", bank.questions.length],
-    ["Subjects", bank.availableSubjects.length],
-    ["Years", bank.availableYears.length]
-  ].map(([label, val]) => /* @__PURE__ */ React.createElement("div", { key: label, className: "rounded-xl px-4 py-3 text-center", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement("div", { className: "serif text-2xl font-semibold" }, val), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-0.5", style: { color: "var(--ink-soft)" } }, label))))), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 space-y-6" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Subjects"), /* @__PURE__ */ React.createElement(ChipMultiSelect, { options: bank.availableSubjects, selected: subjects, onChange: setSubjects, icon: "book-open" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Years"), /* @__PURE__ */ React.createElement(ChipMultiSelect, { options: bank.availableYears, selected: years, onChange: setYears, icon: "calendar" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Mode"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2.5" }, [
+  const pools = [
+    { id: "new", title: "New only", desc: "Not studied yet" },
+    { id: "due", title: "Due for review", desc: "Time to revisit" },
+    { id: "wrong", title: "Got wrong", desc: "Missed last time" },
+    { id: "all", title: "Everything", desc: "Studied or not" }
+  ];
+  return /* @__PURE__ */ React.createElement("div", { className: "max-w-3xl mx-auto px-5 py-10 fade-up" }, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 mb-6" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-4 flex-wrap" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs uppercase tracking-wide font-semibold", style: { color: "var(--gold)" } }, "Question bank ready"), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mt-1" }, /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold break-words" }, bank.title), /* @__PURE__ */ React.createElement("button", { onClick: () => setRenaming(true), "aria-label": "Rename paper", title: "Rename paper", className: "w-7 h-7 rounded-full flex items-center justify-center shrink-0 hover:opacity-70", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 12 })))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 flex-wrap" }, /* @__PURE__ */ React.createElement("button", { onClick: () => setShowReview(true), className: "text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "list-checks", size: 12 }), " Review & fix"), /* @__PURE__ */ React.createElement("button", { onClick: () => exportBank(bank), className: "text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "download", size: 12 }), " Export"), /* @__PURE__ */ React.createElement("button", { onClick: () => setState((s) => ({ ...s, bank: null })), className: "text-xs font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "rotate-ccw", size: 12 }), " Upload another"))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-4 gap-2.5 mt-5" }, [
+    ["Questions", progress.total],
+    ["Studied", progress.studied],
+    ["Left to study", progress.fresh],
+    ["Due review", progress.due]
+  ].map(([label, val]) => /* @__PURE__ */ React.createElement("div", { key: label, className: "rounded-xl px-2 py-3 text-center", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement("div", { className: "serif text-2xl font-semibold" }, val), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-0.5", style: { color: "var(--ink-soft)" } }, label)))), progress.total > 0 && /* @__PURE__ */ React.createElement("div", { className: "mt-4" }, /* @__PURE__ */ React.createElement("div", { className: "h-2 rounded-full overflow-hidden", style: { background: "var(--paper)" }, role: "progressbar", "aria-valuenow": progress.studied, "aria-valuemin": 0, "aria-valuemax": progress.total, "aria-label": "Questions studied" }, /* @__PURE__ */ React.createElement("div", { className: "h-full rounded-full", style: { width: `${progress.studied / progress.total * 100}%`, background: "var(--correct)" } })), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mt-1.5 text-[11px]", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", null, progress.studied, " of ", progress.total, " studied", progress.accuracy !== null ? ` \xB7 ${progress.accuracy}% right overall` : ""), progress.studied > 0 && (confirmReset ? /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5" }, /* @__PURE__ */ React.createElement("span", { style: { color: "var(--wrong)" } }, "Clear progress for this paper?"), /* @__PURE__ */ React.createElement("button", { onClick: () => {
+    resetPaperProgress(setState, bank);
+    setConfirmReset(false);
+    setPool("all");
+    setOrdered(false);
+    push("Progress reset", { tone: "save" });
+  }, className: "font-semibold px-2 py-0.5 rounded-md", style: { background: "var(--wrong)", color: "#fff" } }, "Yes"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmReset(false), className: "px-2 py-0.5 rounded-md", style: { border: "1px solid var(--rule)" } }, "No")) : /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmReset(true), className: "underline" }, "Reset progress"))))), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 space-y-6" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Subjects"), /* @__PURE__ */ React.createElement(ChipMultiSelect, { options: bank.availableSubjects, selected: subjects, onChange: setSubjects, icon: "book-open" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Years"), /* @__PURE__ */ React.createElement(ChipMultiSelect, { options: bank.availableYears, selected: years, onChange: setYears, icon: "calendar" })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Which questions?"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2", role: "radiogroup", "aria-label": "Which questions" }, pools.map((p) => {
+    const n = counts[p.id];
+    const disabled = n === 0 && p.id !== "all";
+    return /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        key: p.id,
+        role: "radio",
+        "aria-checked": pool === p.id,
+        disabled,
+        onClick: () => setPool(p.id),
+        className: "text-left rounded-xl px-3.5 py-3 transition disabled:opacity-40",
+        style: pool === p.id ? { border: "1.5px solid var(--gold)", background: "var(--gold-soft)" } : { border: "1px solid var(--rule)" }
+      },
+      /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-2 text-sm font-semibold" }, /* @__PURE__ */ React.createElement("span", null, p.title), /* @__PURE__ */ React.createElement("span", { className: "mono text-xs" }, n)),
+      /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-0.5", style: { color: "var(--ink-soft)" } }, p.desc)
+    );
+  }))), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Mode"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2.5" }, [
     { id: "exam", title: "Exam mode", desc: "Timed, palette navigation, results at the end", icon: "timer" },
     { id: "study", title: "Study mode", desc: "Untimed, instant feedback, explanations as you go", icon: "graduation-cap" }
   ].map((m) => /* @__PURE__ */ React.createElement(
@@ -1427,9 +1662,26 @@ function ConfiguratorScreen({ state, setState, push }) {
       onChange: (e) => setCount(Number(e.target.value)),
       className: "w-full accent-current",
       style: { color: "var(--gold)" },
-      disabled: maxCount === 0
+      disabled: maxCount === 0,
+      "aria-label": "Number of questions"
     }
-  ), /* @__PURE__ */ React.createElement("div", { className: "flex gap-1.5 mt-2 flex-wrap" }, [5, 10, 20, 50].filter((n) => n <= maxCount).map((n) => /* @__PURE__ */ React.createElement("button", { key: n, onClick: () => setCount(n), className: "px-2.5 py-1 rounded-full text-[11px]", style: { border: "1px solid var(--rule)" } }, n)), maxCount > 0 && /* @__PURE__ */ React.createElement("button", { onClick: () => setCount(maxCount), className: "px-2.5 py-1 rounded-full text-[11px]", style: { border: "1px solid var(--rule)" } }, "All (", maxCount, ")"))), mode === "exam" && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2 flex items-center justify-between", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", null, "Time limit"), /* @__PURE__ */ React.createElement("span", { className: "mono", style: { color: "var(--ink)" } }, timerMins, " min")), /* @__PURE__ */ React.createElement("input", { type: "range", min: 5, max: 180, step: 5, value: timerMins, onChange: (e) => setTimerMins(Number(e.target.value)), className: "w-full" })), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("div", { className: "flex gap-1.5 mt-2 flex-wrap" }, [5, 10, 15, 20, 30, 50].filter((n) => n <= maxCount).map((n) => /* @__PURE__ */ React.createElement("button", { key: n, onClick: () => setCount(n), className: "px-2.5 py-1 rounded-full text-[11px]", style: { border: "1px solid var(--rule)" } }, n)), maxCount > 0 && /* @__PURE__ */ React.createElement("button", { onClick: () => setCount(maxCount), className: "px-2.5 py-1 rounded-full text-[11px]", style: { border: "1px solid var(--rule)" } }, "All (", maxCount, ")"))), /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5" }, /* @__PURE__ */ React.createElement(
+    Toggle,
+    {
+      checked: ordered,
+      onChange: setOrdered,
+      label: "Keep paper order",
+      desc: ordered ? firstUp ? `Takes questions in the order they appear in the paper, starting from Q${firstUp}.` : "Takes questions in the order they appear in the paper." : "Off: picks questions at random."
+    }
+  ), /* @__PURE__ */ React.createElement(
+    Toggle,
+    {
+      checked: !!state.shuffleOptions,
+      onChange: (v) => setState((s) => ({ ...s, shuffleOptions: v })),
+      label: "Shuffle answer options",
+      desc: "Mixes up A\u2013D every time, so you learn the answer rather than its letter. Questions with \u201Call of the above\u201D or similar keep their order."
+    }
+  )), mode === "exam" && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2 flex items-center justify-between", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", null, "Time limit"), /* @__PURE__ */ React.createElement("span", { className: "mono", style: { color: "var(--ink)" } }, timerMins, " min")), /* @__PURE__ */ React.createElement("input", { type: "range", min: 5, max: 180, step: 5, value: timerMins, onChange: (e) => setTimerMins(Number(e.target.value)), className: "w-full", "aria-label": "Time limit in minutes" })), /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: start,
@@ -1438,8 +1690,88 @@ function ConfiguratorScreen({ state, setState, push }) {
       style: { background: "var(--ink)", color: "var(--paper)" }
     },
     /* @__PURE__ */ React.createElement(Icon, { name: "play", size: 15 }),
-    " Start CBT exam"
-  ), showReview && /* @__PURE__ */ React.createElement(BankReviewModal, { bank, setState, push, onClose: () => setShowReview(false) })));
+    " ",
+    maxCount === 0 ? "No questions in this selection" : `Start ${count} question${count === 1 ? "" : "s"}`
+  )), showReview && /* @__PURE__ */ React.createElement(BankReviewModal, { bank, setState, push, onClose: () => setShowReview(false) }), renaming && /* @__PURE__ */ React.createElement(RenameModal, { title: bank.title, onClose: () => setRenaming(false), onSave: (t) => {
+    renamePaper(setState, bank.savedId, t);
+    setRenaming(false);
+    push("Paper renamed", { tone: "save" });
+  } }));
+}
+function LibraryScreen({ state, setState, push, onStudy, onAddNew }) {
+  const [renamingId, setRenamingId] = useState(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+  const [query, setQuery] = useState("");
+  const qstats = state.qstats || {};
+  const papers = state.savedBanks || [];
+  const needle = query.trim().toLowerCase();
+  const shown = papers.filter((e) => !needle || `${e.bank.title || ""} ${e.sourceName || ""}`.toLowerCase().includes(needle));
+  const renaming = papers.find((e) => e.id === renamingId);
+  return /* @__PURE__ */ React.createElement("div", { className: "max-w-3xl mx-auto px-5 py-10 fade-up" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-3 mb-5 flex-wrap" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("h2", { className: "serif text-2xl font-semibold" }, "Your library"), /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1", style: { color: "var(--ink-soft)" } }, "Every paper you've extracted, with how far you've got in each.")), /* @__PURE__ */ React.createElement("button", { onClick: onAddNew, className: "px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2", style: { background: "var(--ink)", color: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "upload", size: 14 }), " Add new PDF")), papers.length > 4 && /* @__PURE__ */ React.createElement("input", { value: query, onChange: (e) => setQuery(e.target.value), placeholder: "Search papers", "aria-label": "Search papers", className: "w-full rounded-lg px-3 py-2.5 text-sm mb-4", style: inputStyle }), papers.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-8 text-center" }, /* @__PURE__ */ React.createElement("div", { className: "serif text-lg font-semibold mb-1" }, "Nothing here yet"), /* @__PURE__ */ React.createElement("p", { className: "text-sm mb-4", style: { color: "var(--ink-soft)" } }, "Papers you extract from a PDF are kept here so you never have to upload them again."), /* @__PURE__ */ React.createElement("button", { onClick: onAddNew, className: "px-4 py-2.5 rounded-xl text-sm font-semibold", style: { background: "var(--ink)", color: "var(--paper)" } }, "Upload a PDF")), papers.length > 0 && shown.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "text-sm text-center py-8", style: { color: "var(--ink-soft)" } }, "No papers match."), /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, shown.map((entry) => {
+    const p = paperProgress({ ...entry.bank, savedId: entry.id }, qstats);
+    const pct = p.total ? p.studied / p.total * 100 : 0;
+    return /* @__PURE__ */ React.createElement("div", { key: entry.id, className: "card rounded-2xl p-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start gap-3" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-[15px] leading-snug break-words" }, entry.bank.title || entry.sourceName), /* @__PURE__ */ React.createElement("div", { className: "text-[11.5px] mt-1", style: { color: "var(--ink-soft)" } }, p.total, " questions \xB7 ", (entry.bank.availableSubjects || []).length, " subject", (entry.bank.availableSubjects || []).length === 1 ? "" : "s", " \xB7 added ", timeAgo(entry.savedAt))), /* @__PURE__ */ React.createElement("button", { onClick: () => setRenamingId(entry.id), "aria-label": "Rename", title: "Rename", className: "w-8 h-8 rounded-lg flex items-center justify-center hover:opacity-70 shrink-0", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 13 }))), /* @__PURE__ */ React.createElement("div", { className: "mt-3" }, /* @__PURE__ */ React.createElement("div", { className: "h-2 rounded-full overflow-hidden", style: { background: "var(--paper)" }, role: "progressbar", "aria-valuenow": p.studied, "aria-valuemin": 0, "aria-valuemax": p.total, "aria-label": "Questions studied" }, /* @__PURE__ */ React.createElement("div", { className: "h-full rounded-full", style: { width: `${pct}%`, background: "var(--correct)" } })), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-[11.5px]", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("strong", { style: { color: "var(--ink)" } }, p.studied), " studied \xB7 ", /* @__PURE__ */ React.createElement("strong", { style: { color: "var(--ink)" } }, p.fresh), " to go"), p.accuracy !== null && /* @__PURE__ */ React.createElement("span", null, p.accuracy, "% right"), p.due > 0 && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full font-medium", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, p.due, " due for review"))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mt-3.5" }, /* @__PURE__ */ React.createElement("button", { onClick: () => onStudy(entry), className: "flex-1 py-2.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2", style: { background: "var(--ink)", color: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "play", size: 13 }), " Study"), p.due > 0 && /* @__PURE__ */ React.createElement("button", { onClick: () => onStudy(entry, { pool: "due", ordered: false }), className: "py-2.5 px-3.5 rounded-xl text-sm font-semibold", style: { border: "1px solid var(--rule)" } }, "Review due"), /* @__PURE__ */ React.createElement("button", { onClick: () => exportBank(entry.bank, entry.sourceName), "aria-label": "Export as file", title: "Export as file", className: "w-10 h-10 rounded-xl flex items-center justify-center hover:opacity-70", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "download", size: 14 })), confirmDeleteId === entry.id ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("button", { onClick: () => {
+      deletePaper(setState, entry.id);
+      setConfirmDeleteId(null);
+      push("Paper deleted", { tone: "save" });
+    }, className: "text-xs font-semibold px-3 h-10 rounded-xl", style: { background: "var(--wrong)", color: "#fff" } }, "Delete"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmDeleteId(null), className: "text-xs px-3 h-10 rounded-xl", style: { border: "1px solid var(--rule)" } }, "Keep")) : /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmDeleteId(entry.id), "aria-label": "Delete", title: "Delete", className: "w-10 h-10 rounded-xl flex items-center justify-center hover:opacity-70", style: { border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "trash-2", size: 14 }))));
+  })), renaming && /* @__PURE__ */ React.createElement(RenameModal, { title: renaming.bank.title || renaming.sourceName, onClose: () => setRenamingId(null), onSave: (t) => {
+    renamePaper(setState, renaming.id, t);
+    setRenamingId(null);
+    push("Paper renamed", { tone: "save" });
+  } }));
+}
+function LineChart({ points }) {
+  if (points.length < 2) return /* @__PURE__ */ React.createElement("div", { className: "text-xs py-6 text-center", style: { color: "var(--ink-soft)" } }, "Finish at least two tests to see your trend.");
+  const W = 300, H = 120, padX = 22, padY = 16;
+  const x = (i) => padX + (W - 2 * padX) * (i / (points.length - 1));
+  const y = (v) => H - padY - (H - 2 * padY) * (v / 100);
+  const d = points.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(" ");
+  return /* @__PURE__ */ React.createElement("svg", { viewBox: `0 0 ${W} ${H}`, className: "w-full", role: "img", "aria-label": `Scores over your last ${points.length} tests, from ${points[0]}% to ${points[points.length - 1]}%` }, [0, 50, 100].map((v) => /* @__PURE__ */ React.createElement("g", { key: v }, /* @__PURE__ */ React.createElement("line", { x1: padX, x2: W - padX, y1: y(v), y2: y(v), style: { stroke: "var(--rule)" }, strokeWidth: "1", strokeDasharray: v === 50 ? "3 3" : void 0 }), /* @__PURE__ */ React.createElement("text", { x: padX - 5, y: y(v) + 3, textAnchor: "end", fontSize: "8", style: { fill: "var(--ink-soft)" } }, v))), /* @__PURE__ */ React.createElement("path", { d, fill: "none", style: { stroke: "var(--gold)" }, strokeWidth: "2", strokeLinejoin: "round", strokeLinecap: "round" }), points.map((v, i) => /* @__PURE__ */ React.createElement("circle", { key: i, cx: x(i), cy: y(v), r: "3", style: { fill: "var(--gold)" } })));
+}
+function ProgressScreen({ state, onStudy, goHome }) {
+  const now = Date.now();
+  const stats = Object.values(state.qstats || {}).filter((s) => s.seen > 0);
+  const history = state.history || [];
+  const papers = new Map((state.savedBanks || []).map((e) => [e.id, e]));
+  const totalSeen = stats.reduce((n, s) => n + s.seen, 0);
+  const totalCorrect = stats.reduce((n, s) => n + s.correct, 0);
+  const timedN = stats.reduce((n, s) => n + (s.timeN || 0), 0);
+  const timeSum = stats.reduce((n, s) => n + (s.time || 0), 0);
+  const dueTotal = stats.filter((s) => s.due <= now).length;
+  const groups = {};
+  stats.forEach((s) => {
+    const k = `${s.paperId}|${s.subject}`;
+    const g = groups[k] || (groups[k] = { paperId: s.paperId, subject: s.subject, seen: 0, correct: 0, time: 0, timeN: 0, wrong: 0 });
+    g.seen += s.seen;
+    g.correct += s.correct;
+    g.time += s.time || 0;
+    g.timeN += s.timeN || 0;
+    if (s.lastCorrect === false) g.wrong++;
+  });
+  const paperName = (id) => {
+    const e = papers.get(id);
+    return e ? e.bank.title || e.sourceName : id === "sample" ? "Sample paper" : "Deleted paper";
+  };
+  const topics = Object.values(groups).map((g) => ({ ...g, acc: Math.round(g.correct / g.seen * 100), avg: g.timeN ? g.time / g.timeN : null }));
+  const weak = topics.filter((t) => t.seen >= 3).sort((a, b) => a.acc - b.acc).slice(0, 6);
+  const strong = topics.filter((t) => t.seen >= 3).sort((a, b) => b.acc - a.acc).slice(0, 1)[0];
+  const dueByPaper = (state.savedBanks || []).map((e) => ({ e, p: paperProgress({ ...e.bank, savedId: e.id }, state.qstats) })).filter((x) => x.p.due > 0);
+  const trend = history.slice(0, 15).reverse().map((h) => h.pct);
+  const hasData = history.length > 0 || stats.length > 0;
+  if (!hasData) {
+    return /* @__PURE__ */ React.createElement("div", { className: "max-w-3xl mx-auto px-5 py-10 fade-up" }, /* @__PURE__ */ React.createElement("h2", { className: "serif text-2xl font-semibold mb-4" }, "Your progress"), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-8 text-center" }, /* @__PURE__ */ React.createElement("div", { className: "serif text-lg font-semibold mb-1" }, "No progress yet"), /* @__PURE__ */ React.createElement("p", { className: "text-sm mb-4", style: { color: "var(--ink-soft)" } }, "Finish a test and your scores, weak topics and review schedule will show up here."), /* @__PURE__ */ React.createElement("button", { onClick: goHome, className: "px-4 py-2.5 rounded-xl text-sm font-semibold", style: { background: "var(--ink)", color: "var(--paper)" } }, "Start studying")));
+  }
+  return /* @__PURE__ */ React.createElement("div", { className: "max-w-3xl mx-auto px-5 py-10 fade-up" }, /* @__PURE__ */ React.createElement("h2", { className: "serif text-2xl font-semibold mb-4" }, "Your progress"), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-5" }, [
+    ["Tests taken", history.length],
+    ["Answered", totalSeen],
+    ["Accuracy", totalSeen ? `${Math.round(totalCorrect / totalSeen * 100)}%` : "\u2013"],
+    ["Avg per question", timedN ? fmtDur(timeSum / timedN) : "\u2013"]
+  ].map(([label, val]) => /* @__PURE__ */ React.createElement("div", { key: label, className: "card rounded-xl px-3 py-3.5 text-center" }, /* @__PURE__ */ React.createElement("div", { className: "serif text-2xl font-semibold" }, val), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-0.5", style: { color: "var(--ink-soft)" } }, label)))), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-5 mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2", style: { color: "var(--ink-soft)" } }, "Score over your last ", Math.min(history.length, 15), " tests"), /* @__PURE__ */ React.createElement(LineChart, { points: trend })), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-5 mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mb-3" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, "Weak spots"), strong && /* @__PURE__ */ React.createElement("div", { className: "text-[11px]", style: { color: "var(--ink-soft)" } }, "Strongest: ", /* @__PURE__ */ React.createElement("strong", { style: { color: "var(--correct)" } }, strong.subject), " (", strong.acc, "%)")), weak.length === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-sm", style: { color: "var(--ink-soft)" } }, "Answer at least 3 questions in a subject and your weakest ones will show up here.") : /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, weak.map((t) => {
+    const entry = papers.get(t.paperId);
+    const tone = t.acc >= 70 ? "var(--correct)" : t.acc >= 50 ? "var(--gold)" : "var(--wrong)";
+    return /* @__PURE__ */ React.createElement("div", { key: `${t.paperId}|${t.subject}` }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between gap-3 text-sm" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold truncate" }, t.subject), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] truncate", style: { color: "var(--ink-soft)" } }, paperName(t.paperId), t.avg !== null ? ` \xB7 avg ${fmtDur(t.avg)} per question` : "")), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 shrink-0" }, /* @__PURE__ */ React.createElement("span", { className: "mono text-sm font-semibold", style: { color: tone } }, t.acc, "%"), entry && /* @__PURE__ */ React.createElement("button", { onClick: () => onStudy(entry, { pool: t.wrong > 0 ? "wrong" : "all", subjects: [t.subject], ordered: false }), className: "text-xs font-semibold px-3 py-1.5 rounded-lg", style: { border: "1px solid var(--rule)" } }, "Practise"))), /* @__PURE__ */ React.createElement("div", { className: "h-1.5 rounded-full mt-1.5 overflow-hidden", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement("div", { className: "h-full rounded-full", style: { width: `${t.acc}%`, background: tone } })), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-1", style: { color: "var(--ink-soft)" } }, t.correct, " right out of ", t.seen, " attempts", t.wrong > 0 ? ` \xB7 ${t.wrong} still wrong` : ""));
+  }))), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-5 mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink-soft)" } }, "Spaced review"), /* @__PURE__ */ React.createElement("p", { className: "text-xs mb-3", style: { color: "var(--ink-soft)" } }, "Questions come back after 1, 3, 7 and 14 days while you keep getting them right \u2014 and straight away when you get one wrong."), dueTotal === 0 ? /* @__PURE__ */ React.createElement("div", { className: "text-sm" }, "Nothing due right now. \u{1F389}") : /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, dueByPaper.map(({ e, p }) => /* @__PURE__ */ React.createElement("div", { key: e.id, className: "flex items-center justify-between gap-3" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 text-sm" }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold" }, p.due), " due \xB7 ", /* @__PURE__ */ React.createElement("span", { className: "truncate", style: { color: "var(--ink-soft)" } }, e.bank.title || e.sourceName)), /* @__PURE__ */ React.createElement("button", { onClick: () => onStudy(e, { pool: "due", ordered: false }), className: "text-xs font-semibold px-3 py-1.5 rounded-lg shrink-0", style: { background: "var(--ink)", color: "var(--paper)" } }, "Review"))))), history.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-5" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-3", style: { color: "var(--ink-soft)" } }, "Recent tests"), /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5" }, history.slice(0, 8).map((h) => /* @__PURE__ */ React.createElement("div", { key: h.id, className: "flex items-center gap-3 text-sm" }, /* @__PURE__ */ React.createElement("span", { className: "mono text-sm font-semibold w-11 shrink-0", style: { color: gradeFor(h.pct).tone } }, h.pct, "%"), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "truncate" }, h.paper || "Practice test"), /* @__PURE__ */ React.createElement("div", { className: "text-[11px]", style: { color: "var(--ink-soft)" } }, h.correct, "/", h.total, " \xB7 ", h.mode === "exam" ? "Exam" : "Study", " \xB7 ", fmtDur(h.timeTaken || 0), " \xB7 ", timeAgo(h.date))))))));
 }
 function NavPalette({ questions, answers, flagged, currentIndex, mode, submitted, onJump }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -1486,11 +1818,13 @@ function ExamScreen({ state, setState, push, onFinish }) {
         const t = s.activeTest;
         const now = Date.now();
         const delta = Math.max(0, (now - (t.lastTickAt || now)) / 1e3);
+        const cur = t.questions[t.currentIndex];
+        const qTimes = cur ? { ...t.qTimes || {}, [cur.id]: ((t.qTimes || {})[cur.id] || 0) + Math.min(delta, 60) } : t.qTimes || {};
         if (t.mode === "exam") {
           const remaining = Math.max(0, (t.remainingSeconds || 0) - delta);
-          return { ...s, activeTest: { ...t, remainingSeconds: remaining, lastTickAt: now } };
+          return { ...s, activeTest: { ...t, remainingSeconds: remaining, lastTickAt: now, qTimes } };
         }
-        return { ...s, activeTest: { ...t, elapsedSeconds: (t.elapsedSeconds || 0) + delta, lastTickAt: now } };
+        return { ...s, activeTest: { ...t, elapsedSeconds: (t.elapsedSeconds || 0) + delta, lastTickAt: now, qTimes } };
       });
     }, 1e3);
     return () => clearInterval(interval);
@@ -1659,6 +1993,11 @@ function ResultsScreen({ state, setState, result, push, onExit }) {
   const numIncorrect = graded.filter((g) => g.answered && !g.correct).length;
   const numUnanswered = graded.filter((g) => !g.answered).length;
   const pct = questions.length ? numCorrect / questions.length * 100 : 0;
+  const qTimes = result.qTimes || {};
+  const timed = graded.filter((g) => (qTimes[g.id] || 0) >= 1);
+  const avgTime = timed.length ? timed.reduce((n, g) => n + qTimes[g.id], 0) / timed.length : null;
+  const slowest = timed.reduce((m, g) => !m || qTimes[g.id] > qTimes[m.id] ? g : m, null);
+  const missed = graded.filter((g) => !g.correct);
   const bySubject = useMemo(() => {
     const map = {};
     graded.forEach((g) => {
@@ -1677,22 +2016,14 @@ function ResultsScreen({ state, setState, result, push, onExit }) {
   }, [graded]);
   const filtered = graded.filter((g) => tab === "all" ? true : tab === "incorrect" ? g.answered && !g.correct : result.flagged.includes(g.id));
   const retake = () => {
-    const shuffled = shuffle(questions);
-    setState((s) => ({ ...s, activeTest: {
-      id: uid(),
-      status: "IN_PROGRESS",
-      mode,
-      config: result.config,
-      questions: shuffled,
-      answers: {},
-      flagged: [],
-      currentIndex: 0,
-      remainingSeconds: mode === "exam" ? result.config.timerMins * 60 : 0,
-      elapsedSeconds: 0,
-      lastTickAt: Date.now(),
-      startedAt: Date.now(),
-      submittedAt: null
-    } }));
+    const list = result.config.ordered ? questions : shuffle(questions);
+    setState((s) => ({ ...s, activeTest: makeTest({ questions: list, mode, config: result.config }) }));
+  };
+  const retryMissed = () => {
+    const qs = questions.filter((q) => answers[q.id] !== q.correctOption);
+    if (qs.length === 0) return;
+    const cfg = { ...result.config, count: qs.length, timerMins: Math.max(5, qs.length) };
+    setState((s) => ({ ...s, activeTest: makeTest({ questions: result.config.ordered ? qs : shuffle(qs), mode, config: cfg }) }));
   };
   const newConfig = () => {
     onExit();
@@ -1706,7 +2037,7 @@ function ResultsScreen({ state, setState, result, push, onExit }) {
     ["Correct", numCorrect, "var(--correct)"],
     ["Incorrect", numIncorrect, "var(--wrong)"],
     ["Unanswered", numUnanswered, "var(--ink-soft)"]
-  ].map(([label, val, color]) => /* @__PURE__ */ React.createElement("div", { key: label, className: "text-center" }, /* @__PURE__ */ React.createElement("div", { className: "serif text-2xl font-semibold", style: { color } }, val), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-0.5", style: { color: "var(--ink-soft)" } }, label))), /* @__PURE__ */ React.createElement("div", { className: "col-span-3 pt-3 mt-1 flex items-center justify-center gap-1.5 text-xs", style: { borderTop: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "clock", size: 12 }), " Time taken: ", fmtTime(elapsedTotal)))), /* @__PURE__ */ React.createElement("div", { className: "grid sm:grid-cols-2 gap-4 mb-6" }, /* @__PURE__ */ React.createElement(BreakdownBars, { title: "Accuracy by subject", groups: bySubject }), /* @__PURE__ */ React.createElement(BreakdownBars, { title: "Accuracy by year", groups: byYear })), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex gap-1.5 mb-4" }, [["all", "All questions"], ["incorrect", "Incorrect only"], ["flagged", "Flagged"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
+  ].map(([label, val, color]) => /* @__PURE__ */ React.createElement("div", { key: label, className: "text-center" }, /* @__PURE__ */ React.createElement("div", { className: "serif text-2xl font-semibold", style: { color } }, val), /* @__PURE__ */ React.createElement("div", { className: "text-[11px] mt-0.5", style: { color: "var(--ink-soft)" } }, label))), /* @__PURE__ */ React.createElement("div", { className: "col-span-3 pt-3 mt-1 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 text-xs", style: { borderTop: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "clock", size: 12 }), " Time taken: ", fmtTime(elapsedTotal), avgTime !== null && /* @__PURE__ */ React.createElement("span", null, " \xB7 Avg ", fmtDur(avgTime), " per question"), slowest && /* @__PURE__ */ React.createElement("span", null, " \xB7 Slowest Q", slowest.number, " (", fmtDur(qTimes[slowest.id]), ")")))), /* @__PURE__ */ React.createElement("div", { className: "grid sm:grid-cols-2 gap-4 mb-6" }, /* @__PURE__ */ React.createElement(BreakdownBars, { title: "Accuracy by subject", groups: bySubject }), /* @__PURE__ */ React.createElement(BreakdownBars, { title: "Accuracy by year", groups: byYear })), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex gap-1.5 mb-4" }, [["all", "All questions"], ["incorrect", "Incorrect only"], ["flagged", "Flagged"]].map(([id, label]) => /* @__PURE__ */ React.createElement(
     "button",
     {
       key: id,
@@ -1717,7 +2048,7 @@ function ResultsScreen({ state, setState, result, push, onExit }) {
     label
   ))), /* @__PURE__ */ React.createElement("div", { className: "space-y-3 max-h-[480px] overflow-y-auto scrollthin pr-1" }, filtered.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "text-sm text-center py-8", style: { color: "var(--ink-soft)" } }, "Nothing here."), filtered.map((g, i) => {
     var _a, _b;
-    return /* @__PURE__ */ React.createElement("div", { key: g.id, className: "rounded-xl p-4", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-2 flex-wrap text-[11px]", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold", style: { color: "var(--ink)" } }, "Q", g.number), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", g.subject), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", g.year), g.answered ? g.correct ? /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--correct-soft)", color: "var(--correct)" } }, "Correct") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--wrong-soft)", color: "var(--wrong)" } }, "Incorrect") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--paper)" } }, "Unanswered"), /* @__PURE__ */ React.createElement("button", { onClick: () => setEditingQ(questions.find((x) => x.id === g.id)), className: "ml-auto flex items-center gap-1 px-2 py-0.5 rounded-full hover:opacity-80", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 10 }), " Fix")), g.passage && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg p-3 mb-2 text-[12.5px] leading-relaxed", style: { background: "var(--paper)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: g.passage })), /* @__PURE__ */ React.createElement(PageImageViewer, { question: g, bank: state.bank }), /* @__PURE__ */ React.createElement("div", { className: "text-sm mb-2 serif" }, /* @__PURE__ */ React.createElement(MathText, { text: g.questionText })), /* @__PURE__ */ React.createElement("div", { className: "text-xs space-y-1" }, /* @__PURE__ */ React.createElement("div", { style: { color: "var(--ink-soft)" } }, "Your answer: ", /* @__PURE__ */ React.createElement("span", { className: "font-medium", style: { color: g.answered ? g.correct ? "var(--correct)" : "var(--wrong)" : "var(--ink-soft)" } }, g.selected ? `${g.selected}. ${((_a = g.options.find((o) => o.label === g.selected)) == null ? void 0 : _a.text) || ""}` : "\u2014")), !g.correct && /* @__PURE__ */ React.createElement("div", { style: { color: "var(--ink-soft)" } }, "Correct answer: ", /* @__PURE__ */ React.createElement("span", { className: "font-medium", style: { color: "var(--correct)" } }, g.correctOption, ". ", (_b = g.options.find((o) => o.label === g.correctOption)) == null ? void 0 : _b.text))), g.explanation && /* @__PURE__ */ React.createElement("details", { className: "mt-2" }, /* @__PURE__ */ React.createElement("summary", { className: "text-xs font-medium cursor-pointer", style: { color: "var(--gold)" } }, "Explanation"), /* @__PURE__ */ React.createElement("div", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: g.explanation }))));
+    return /* @__PURE__ */ React.createElement("div", { key: g.id, className: "rounded-xl p-4", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-2 flex-wrap text-[11px]", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold", style: { color: "var(--ink)" } }, "Q", g.number), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", g.subject), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", g.year), (qTimes[g.id] || 0) >= 1 && /* @__PURE__ */ React.createElement("span", null, "\xB7 \u23F1 ", fmtDur(qTimes[g.id])), g.answered ? g.correct ? /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--correct-soft)", color: "var(--correct)" } }, "Correct") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--wrong-soft)", color: "var(--wrong)" } }, "Incorrect") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--paper)" } }, "Unanswered"), /* @__PURE__ */ React.createElement("button", { onClick: () => setEditingQ(questions.find((x) => x.id === g.id)), className: "ml-auto flex items-center gap-1 px-2 py-0.5 rounded-full hover:opacity-80", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 10 }), " Fix")), g.passage && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg p-3 mb-2 text-[12.5px] leading-relaxed", style: { background: "var(--paper)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: g.passage })), /* @__PURE__ */ React.createElement(PageImageViewer, { question: g, bank: state.bank }), /* @__PURE__ */ React.createElement("div", { className: "text-sm mb-2 serif" }, /* @__PURE__ */ React.createElement(MathText, { text: g.questionText })), /* @__PURE__ */ React.createElement("div", { className: "text-xs space-y-1" }, /* @__PURE__ */ React.createElement("div", { style: { color: "var(--ink-soft)" } }, "Your answer: ", /* @__PURE__ */ React.createElement("span", { className: "font-medium", style: { color: g.answered ? g.correct ? "var(--correct)" : "var(--wrong)" : "var(--ink-soft)" } }, g.selected ? `${g.selected}. ${((_a = g.options.find((o) => o.label === g.selected)) == null ? void 0 : _a.text) || ""}` : "\u2014")), !g.correct && /* @__PURE__ */ React.createElement("div", { style: { color: "var(--ink-soft)" } }, "Correct answer: ", /* @__PURE__ */ React.createElement("span", { className: "font-medium", style: { color: "var(--correct)" } }, g.correctOption, ". ", (_b = g.options.find((o) => o.label === g.correctOption)) == null ? void 0 : _b.text))), g.explanation && /* @__PURE__ */ React.createElement("details", { className: "mt-2" }, /* @__PURE__ */ React.createElement("summary", { className: "text-xs font-medium cursor-pointer", style: { color: "var(--gold)" } }, "Explanation"), /* @__PURE__ */ React.createElement("div", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: g.explanation }))));
   }))), editingQ && /* @__PURE__ */ React.createElement(
     QuestionEditor,
     {
@@ -1730,7 +2061,7 @@ function ResultsScreen({ state, setState, result, push, onExit }) {
         push("Question updated", { tone: "save" });
       }
     }
-  ), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col sm:flex-row gap-2.5 mt-6" }, /* @__PURE__ */ React.createElement("button", { onClick: retake, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { background: "var(--ink)", color: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "repeat", size: 14 }), " Retake test"), /* @__PURE__ */ React.createElement("button", { onClick: newConfig, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "sliders-horizontal", size: 14 }), " Configure new test"), /* @__PURE__ */ React.createElement("button", { onClick: newUpload, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "upload", size: 14 }), " Upload another PDF")));
+  ), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col sm:flex-row gap-2.5 mt-6" }, missed.length > 0 && /* @__PURE__ */ React.createElement("button", { onClick: retryMissed, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { background: "var(--gold)", color: "#fff" } }, /* @__PURE__ */ React.createElement(Icon, { name: "target", size: 14 }), " Retry ", missed.length, " missed"), /* @__PURE__ */ React.createElement("button", { onClick: retake, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { background: "var(--ink)", color: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "repeat", size: 14 }), " Retake test"), /* @__PURE__ */ React.createElement("button", { onClick: newConfig, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "sliders-horizontal", size: 14 }), " Configure new test"), /* @__PURE__ */ React.createElement("button", { onClick: newUpload, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "upload", size: 14 }), " Upload another PDF")));
 }
 function App() {
   const [state, setState] = useState(() => {
@@ -1743,6 +2074,9 @@ function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [showResume, setShowResume] = useState(false);
   const [lastResult, setLastResult] = useState(null);
+  const [view, setView] = useState("home");
+  const [preset, setPreset] = useState(null);
+  const [presetNonce, setPresetNonce] = useState(0);
   const [autosaveTick, setAutosaveTick] = useState(false);
   const { toasts, push } = useToasts();
   const initialized = useRef(false);
@@ -1782,9 +2116,10 @@ function App() {
           currentBank = legacyBank;
           await idbSetKV("currentBank", legacyBank);
         }
+        const storedStats = await idbGetKV("qstats");
         const merged = [...byId.values()].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
         prevBanksRef.current = new Map(merged.map((e) => [e.id, e]));
-        if (!cancelled) setState((s) => ({ ...s, savedBanks: merged, bank: currentBank || s.bank || null }));
+        if (!cancelled) setState((s) => ({ ...s, savedBanks: merged, bank: currentBank || s.bank || null, qstats: storedStats || s.qstats || {} }));
       } catch (err) {
         console.error("IndexedDB unavailable \u2014 keeping papers in localStorage instead.", err);
         window.__idbOk = false;
@@ -1813,6 +2148,10 @@ function App() {
     idbSetKV("currentBank", state.bank || null).catch((err) => console.error("Couldn't save current bank", err));
   }, [state.bank, hydrated]);
   useEffect(() => {
+    if (!hydrated || !window.__idbOk) return;
+    idbSetKV("qstats", state.qstats || {}).catch((err) => console.error("Couldn't save progress", err));
+  }, [state.qstats, hydrated]);
+  useEffect(() => {
     if (!hydrated) return;
     saveState(state);
     setAutosaveTick((t) => !t);
@@ -1822,6 +2161,7 @@ function App() {
     if (!t) return;
     const elapsedTotal = Math.round(t.mode === "exam" ? Math.max(0, t.config.timerMins * 60 - t.remainingSeconds) : t.elapsedSeconds || 0);
     const graded = t.questions.filter((q) => q.correctOption === t.answers[q.id]).length;
+    const paper = stateRef.current.bank ? stateRef.current.bank.title : void 0;
     const historyEntry = {
       id: t.id,
       date: Date.now(),
@@ -1831,11 +2171,34 @@ function App() {
       pct: t.questions.length ? Math.round(graded / t.questions.length * 100) : 0,
       subjects: t.config.subjects,
       years: t.config.years,
-      timeTaken: elapsedTotal
+      timeTaken: elapsedTotal,
+      paper
     };
-    setLastResult({ questions: t.questions, answers: t.answers, flagged: t.flagged, mode: t.mode, config: t.config, elapsedTotal });
-    setState((s) => s.activeTest ? { ...s, activeTest: null, history: [historyEntry, ...s.history || []].slice(0, 50) } : s);
+    setLastResult({ questions: t.questions, answers: t.answers, flagged: t.flagged, mode: t.mode, config: t.config, elapsedTotal, qTimes: t.qTimes || {} });
+    setState((s) => s.activeTest ? {
+      ...s,
+      activeTest: null,
+      qstats: recordTestStats(s.qstats || {}, s.activeTest),
+      history: [historyEntry, ...s.history || []].slice(0, 50)
+    } : s);
   }, []);
+  const studyPaper = (entry, presetArg) => {
+    setState((s) => ({ ...s, bank: { ...entry.bank, savedId: entry.id } }));
+    setPreset(presetArg || null);
+    setPresetNonce((n) => n + 1);
+    setLastResult(null);
+    setView("home");
+  };
+  const goNav = (id) => {
+    setLastResult(null);
+    if (id === "home") setPreset(null);
+    setView(id);
+  };
+  const addNew = () => {
+    setState((s) => ({ ...s, bank: null }));
+    setLastResult(null);
+    setView("home");
+  };
   const resume = () => {
     setState((s) => s.activeTest ? { ...s, activeTest: { ...s.activeTest, lastTickAt: Date.now() } } : s);
     setShowResume(false);
@@ -1852,14 +2215,18 @@ function App() {
     screen = /* @__PURE__ */ React.createElement(ExamScreen, { state, setState, push, onFinish: finishTest });
   } else if (!state.activeTest && lastResult) {
     screen = /* @__PURE__ */ React.createElement(ResultsScreen, { state, setState, result: lastResult, push, onExit: () => setLastResult(null) });
+  } else if (!showResume && view === "library") {
+    screen = /* @__PURE__ */ React.createElement(LibraryScreen, { state, setState, push, onStudy: studyPaper, onAddNew: addNew });
+  } else if (!showResume && view === "progress") {
+    screen = /* @__PURE__ */ React.createElement(ProgressScreen, { state, onStudy: studyPaper, goHome: () => goNav("home") });
   } else if (!showResume && state.bank) {
-    screen = /* @__PURE__ */ React.createElement(ConfiguratorScreen, { state, setState, push });
+    screen = /* @__PURE__ */ React.createElement(ConfiguratorScreen, { key: `${state.bank.savedId || "x"}:${presetNonce}`, state, setState, push, preset });
   } else if (!showResume) {
     screen = /* @__PURE__ */ React.createElement(UploadScreen, { state, setState, push });
   } else {
     screen = /* @__PURE__ */ React.createElement("div", { className: "max-w-2xl mx-auto px-5 py-24" });
   }
-  return /* @__PURE__ */ React.createElement("div", { className: "min-h-screen" }, /* @__PURE__ */ React.createElement(Header, { state, setState, onOpenSettings: () => setShowSettings(true), autosaveTick }), screen, showSettings && /* @__PURE__ */ React.createElement(SettingsModal, { state, setState, onClose: () => setShowSettings(false), push }), showResume && state.activeTest && /* @__PURE__ */ React.createElement(ResumeModal, { activeTest: state.activeTest, onResume: resume, onDiscard: discard }), /* @__PURE__ */ React.createElement(ToastStack, { toasts }), /* @__PURE__ */ React.createElement("footer", { className: "max-w-6xl mx-auto px-5 py-10 text-center text-[11px]", style: { color: "var(--ink-soft)" } }, APP_NAME, " runs entirely in your browser \u2014 your PDF and API key never leave this device except to reach your chosen AI provider."));
+  return /* @__PURE__ */ React.createElement("div", { className: "min-h-screen" }, /* @__PURE__ */ React.createElement(Header, { state, setState, onOpenSettings: () => setShowSettings(true), autosaveTick, view: lastResult ? "home" : view, onNav: goNav }), screen, showSettings && /* @__PURE__ */ React.createElement(SettingsModal, { state, setState, onClose: () => setShowSettings(false), push }), showResume && state.activeTest && /* @__PURE__ */ React.createElement(ResumeModal, { activeTest: state.activeTest, onResume: resume, onDiscard: discard }), /* @__PURE__ */ React.createElement(ToastStack, { toasts }), /* @__PURE__ */ React.createElement("footer", { className: "max-w-6xl mx-auto px-5 py-10 text-center text-[11px]", style: { color: "var(--ink-soft)" } }, APP_NAME, " runs entirely in your browser \u2014 your PDF and API key never leave this device except to reach your chosen AI provider."));
 }
 ReactDOM.createRoot(document.getElementById("root")).render(/* @__PURE__ */ React.createElement(App, null));
 
