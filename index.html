@@ -180,36 +180,60 @@
 const { useState, useEffect, useRef, useMemo, useCallback } = React;
 const STORAGE_KEY = "omnicbt_state_v1";
 const APP_NAME = "OmniCBT";
-const SYSTEM_PROMPT = `Extract every multiple-choice question from the past-question text below into this JSON schema:
+const SYSTEM_PROMPT = `You convert pages of a past-question paper into JSON. Accuracy matters far more than speed: a question that is quietly changed (a cube root turned into a square root, (\u03B1 \u2212 \u03B2)\xB2 turned into \u03B1\xB2 \u2212 \u03B2\xB2) is much worse than one you flag as hard to read.
+
+Return ONLY this JSON object (no markdown fences, no commentary):
 {
   "title": "Document Title",
   "availableSubjects": ["Subject1", "Subject2"],
   "availableYears": ["2020", "2021"],
+  "answerKey": { "1": "B", "2": "D" },
   "questions": [
     {
+      "number": 12,
       "id": "q1",
       "year": "2021",
       "subject": "Physics",
       "section": "Section A",
-      "passage": "Shared reading passage, comprehension text, or the full sentence containing an underlined word this question depends on \u2014 omit if self-contained.",
-      "questionText": "Question text (math as LaTeX, e.g. $E=mc^2$)",
+      "passage": "ONLY a shared reading passage, or the sentence an underlined word comes from \u2014 omit if there is none.",
+      "questionText": "Question text (maths as LaTeX inside $...$)",
       "options": [{"label": "A", "text": "Option 1"}, {"label": "B", "text": "Option 2"}],
       "correctOption": "A",
-      "explanation": "Step-by-step answer explanation.",
-      "hasDiagram": false
+      "explanation": "Short worked solution.",
+      "hasDiagram": false,
+      "check": []
     }
   ]
 }
-Rules:
-- Ignore watermarks, "download more at ...", site URLs, and page numbers entirely \u2014 they are not questions and must never appear in your output. If an answer key exists, use it to determine correctOption; otherwise solve each question yourself.
-- LaTeX formatting: every "$" you open MUST have a matching closing "$" \u2014 never leave one unclosed. Wrap ONLY the actual symbol/expression in "$...$" (e.g. "$x^2$", "$\\theta$", "$\\frac{3}{4}$") \u2014 never wrap a full sentence or explanatory prose inside "$...$", and never mix plain English words inside math delimiters. In "explanation" especially, keep math and prose clearly separate: short math spans in "$...$", ordinary sentences outside them.
-- Currency and special symbols: write them as the actual character (\u20A6, \xA3, \u20AC, \xB0, \xD7, \xF7, \u2264, \u2265), never as an escape code like \\u20a6 \u2014 a backslash-u sequence in your output shows up as broken literal text. Nigerian past questions often have the Naira sign \u20A6 extracted as a plain "N" or "n" in front of an amount (e.g. "n 7,200" or "N12,500"); when a bare N/n clearly stands for money, write it as \u20A6.
-- The source is often two-column: pages were reordered left-column-top-to-bottom then right-column-top-to-bottom before reaching you, but that reordering can still be imperfect. Use each question's own printed number as the source of truth for grouping its text and options together and for detecting any leftover misordering \u2014 never merge two different question numbers' content, and never invent a question number that doesn't appear in the text.
-- A question must be understandable on its own: if it depends on a passage, an underlined word, or "the diagram below", copy that context into "passage" (text) or set "hasDiagram": true (a genuine visual figure/graph/circuit/picture only \u2014 never for comprehension or lexis-and-structure, those are text, always false for those).
-- Keep subject and year names clean and identical every time this document is read in (e.g. always "English Language", never "ENGLISH LANGUAGE" sometimes and "English Language" other times) \u2014 you are only seeing one small slice of a larger document, and inconsistent naming across slices fragments one real subject into several.
-- A page can contain the tail of one subject/year followed by a new heading followed by the next one's start \u2014 split at the real boundary, don't label a whole page with one heading.
-- If a heading doesn't repeat on this slice, infer subject/year from context (topic, terminology, numbering continuing from before) rather than leaving it blank. If genuinely undeterminable, use exactly "Unknown" (never "Not Specified"/"N/A"/similar).
-- Output ONLY the JSON object \u2014 no markdown fences, no commentary.`;
+
+READING THE PAGE (the most important part)
+- Copy every question and option exactly as printed. Never solve, simplify, correct, reword or reorder what the paper says.
+- Maths in a PDF is laid out in two dimensions, so the plain text of a maths page is often scrambled. Hints used in that text: ^{x} is raised (a power); _{x} is lowered (a subscript); ^{n}\u221Ax is the n-th root of x (so ^{3}\u221A2 is the cube root of 2, written \\\\sqrt[3]{2}); \u27E6a \u2044 b\u27E7 is a stacked fraction, a over b (written \\\\frac{a}{b}).
+- When a picture of a page is attached, THE PICTURE IS THE SOURCE OF TRUTH. Read the maths from the picture and use the text only to cross-check it. If they disagree, the picture wins.
+- If something is hard to read, give your best reading AND add a short note to "check" (for example "exponent in option C unclear"). Never guess silently.
+
+MATHS FORMAT
+- Put ALL maths inside $...$ \u2014 in questionText, passage and explanation, and in every option that is a fraction, root, power, expression or set: "$\\\\frac{41}{4}$", "$\\\\sqrt[3]{2}$", "$x \\\\in \\\\{1, 2\\\\}$", "$\\\\ln 2$", "$\\\\alpha^{2}$". A plain number such as 42 may stay plain. Never leave a ^, an _ or a stacked fraction as plain text.
+- LaTeX to use: \\\\frac{a}{b}, \\\\sqrt{x}, \\\\sqrt[n]{x}, x^{2}, x_{1}, \\\\alpha, \\\\beta, \\\\leq, \\\\geq, \\\\neq, \\\\in, \\\\cup, \\\\cap, \\\\mathbb{R}, \\\\log_{2}, \\\\ln, \\\\sum_{k=1}^{n}.
+- Every "$" you open MUST be closed. Wrap only the actual symbol or expression, never a whole sentence, and never put English words inside the delimiters. In an explanation keep prose outside the $...$.
+- This is JSON, so every backslash is doubled (\\\\frac), exactly as in the examples above.
+
+QUESTION NUMBERS AND ANSWERS
+- "number" is the question's own printed number, as an integer. Always fill it when a number is printed.
+- If a page shows an answer key or marking scheme (a table or list of letters per question number), copy every answer you can read into "answerKey" as {"<number>": "<letter>"}. For a row such as "Q1\u2013Q10  B B A A \u2026" write one entry per number. An answer-key page is NOT a set of questions: never turn its rows into questions.
+- "correctOption": if the key is visible, use it. Otherwise work the question out step by step, check the result by substituting back, and only then answer. If you are still not sure, give your best answer and add "answer unverified" to "check".
+- "explanation": a short, clean worked solution. Never write notes to yourself ("re-checking", "typo?", "hmm"). If the question looks wrong or inconsistent, say so in "check" and keep the explanation to what you can justify.
+- "passage": ONLY text shared by several questions (a comprehension passage) or the sentence an underlined word comes from. NEVER copy the question itself, or any part of it, into "passage".
+
+OTHER RULES
+- Ignore watermarks, "download more at ...", site URLs and page numbers entirely \u2014 they are not questions and must never appear in your output.
+- Currency and special symbols: write the actual character (\u20A6, \xA3, \u20AC, \xB0, \xD7, \xF7, \u2264, \u2265), never an escape code like \\\\u20a6. Nigerian past questions often have the Naira sign \u20A6 extracted as a plain "N" or "n" in front of an amount (e.g. "n 7,200" or "N12,500"); when a bare N/n clearly stands for money, write \u20A6.
+- The source is often two-column: pages are read column by column, which can still be slightly out of order. Use each question's own printed number to keep its text and options together \u2014 never merge two different question numbers' content, and never invent a number that isn't printed.
+- A question must make sense on its own: if it depends on a passage, an underlined word or "the diagram below", put that context in "passage" (text) or set "hasDiagram": true (a genuine figure, graph, circuit or picture only \u2014 never for comprehension or lexis-and-structure questions).
+- Keep subject and year names clean and identical every time (always "English Language", never "ENGLISH LANGUAGE" in one slice and "English Language" in another) \u2014 you only see a small slice of a larger document.
+- A page can hold the tail of one subject/year followed by a new heading and the start of the next \u2014 split at the real boundary.
+- If a heading doesn't repeat on this slice, infer subject/year from context (topic, terminology, numbering continuing from before). If it genuinely can't be determined, use exactly "Unknown" (never "Not Specified"/"N/A").
+- Output ONLY the JSON object.`;
 const SAMPLE_BANK = {
   title: "Sample Past Questions \u2014 General Science (2019\u20132021)",
   availableSubjects: ["Physics", "Chemistry", "Biology", "Mathematics"],
@@ -292,6 +316,7 @@ function defaultState() {
     pagesPerRequest: 2,
     slowMode: false,
     sendPageImages: false,
+    readMode: "auto",
     theme: "light",
     bank: null,
     savedBanks: [],
@@ -345,7 +370,7 @@ function bankIssues(q) {
   else if (!opts.some((o) => o.label === q.correctOption)) issues.push("Correct answer isn't one of the options");
   if (opts.some((o) => !o.text || !String(o.text).trim())) issues.push("Empty option");
   if (!q.subject || q.subject === "Unknown") issues.push("Subject unknown");
-  if (!q.year || q.year === "Unknown") issues.push("Year unknown");
+  (q.check || []).forEach((c) => issues.push(c));
   return issues;
 }
 function downloadJSON(filename, obj) {
@@ -586,13 +611,14 @@ function MathText({ text, className }) {
 }
 function PageImageViewer({ question, bank }) {
   const [open, setOpen] = useState(false);
-  if (!question.hasDiagram) return null;
   const pageNums = question.sourcePages || [];
   const images = pageNums.map((n) => {
     var _a;
     return (_a = bank == null ? void 0 : bank.pageThumbs) == null ? void 0 : _a[n];
   }).filter(Boolean);
   if (images.length === 0) return null;
+  const isDiagram = !!question.hasDiagram;
+  const label = isDiagram ? open ? "Hide diagram" : "View diagram" : open ? "Hide original page" : "Compare with original page";
   return /* @__PURE__ */ React.createElement("div", { className: "mb-5" }, /* @__PURE__ */ React.createElement(
     "button",
     {
@@ -601,8 +627,8 @@ function PageImageViewer({ question, bank }) {
       style: { border: "1px solid var(--rule)", color: "var(--ink-soft)" }
     },
     /* @__PURE__ */ React.createElement(Icon, { name: "image", size: 13 }),
-    open ? "Hide diagram" : "View diagram"
-  ), open && /* @__PURE__ */ React.createElement("div", { className: "mt-3 space-y-2 rounded-xl p-2 scrollthin overflow-x-auto flex gap-2", style: { border: "1px solid var(--rule)", background: "var(--paper)" } }, images.map((src, i) => /* @__PURE__ */ React.createElement("img", { key: i, src, alt: `Original page ${pageNums[i]}`, className: "rounded-lg max-h-[420px] shrink-0", style: { border: "1px solid var(--rule)" } }))));
+    label
+  ), open && /* @__PURE__ */ React.createElement("div", { className: "mt-3 rounded-xl p-2 scrollthin overflow-auto flex gap-2", style: { border: "1px solid var(--rule)", background: "var(--paper)", maxHeight: "65vh" } }, images.map((src, i) => /* @__PURE__ */ React.createElement("img", { key: i, src, alt: `Original page ${pageNums[i]}`, className: "rounded-lg shrink-0", style: { border: "1px solid var(--rule)", width: 720, maxWidth: "none" } }))));
 }
 function Icon({ name, size = 18, className = "", strokeWidth = 2 }) {
   const ref = useRef(null);
@@ -653,13 +679,7 @@ function ToastStack({ toasts }) {
 }
 async function callOpenAI({ apiKey, model, pages, sendImages }) {
   var _a, _b, _c, _d, _e;
-  const content = [
-    { type: "text", text: "Extract all questions from the following past-question page(s) into the JSON schema described in the system prompt:\n\n" + pages.map((p) => `--- Page ${p.pageNumber} ---
-${p.text}`).join("\n\n") }
-  ];
-  if (sendImages) pages.forEach((p) => {
-    if (p.image) content.push({ type: "image_url", image_url: { url: p.image } });
-  });
+  const content = openAIContent(pages);
   const res = await fetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
@@ -691,13 +711,7 @@ ${p.text}`).join("\n\n") }
 async function callGemini({ apiKey, model, pages, sendImages }) {
   var _a, _b, _c, _d, _e, _f;
   const m = model || "gemini-3.6-flash";
-  const parts = [
-    { text: SYSTEM_PROMPT + "\n\nPage text:\n\n" + pages.map((p) => `--- Page ${p.pageNumber} ---
-${p.text}`).join("\n\n") }
-  ];
-  if (sendImages) pages.forEach((p) => {
-    if (p.image) parts.push({ inline_data: { mime_type: "image/jpeg", data: p.image.split(",")[1] } });
-  });
+  const parts = geminiParts(pages);
   const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
     method: "POST",
     // Key goes in a header, not the web address, so it doesn't end up in
@@ -705,7 +719,7 @@ ${p.text}`).join("\n\n") }
     headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
     body: JSON.stringify({
       contents: [{ role: "user", parts }],
-      generationConfig: { response_mime_type: "application/json", maxOutputTokens: 16e3 }
+      generationConfig: { response_mime_type: "application/json", maxOutputTokens: 16e3, temperature: 0 }
     })
   });
   if (!res.ok) {
@@ -724,13 +738,7 @@ ${p.text}`).join("\n\n") }
   return text;
 }
 async function callAnthropic({ apiKey, model, pages, sendImages }) {
-  const userContent = [
-    { type: "text", text: "Extract all questions from the following past-question page(s) into the JSON schema described in the system prompt:\n\n" + pages.map((p) => `--- Page ${p.pageNumber} ---
-${p.text}`).join("\n\n") }
-  ];
-  if (sendImages) pages.forEach((p) => {
-    if (p.image) userContent.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: p.image.split(",")[1] } });
-  });
+  const userContent = anthropicContent(pages);
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: {
@@ -742,6 +750,7 @@ ${p.text}`).join("\n\n") }
     body: JSON.stringify({
       model: model || "claude-sonnet-4-6",
       max_tokens: 16e3,
+      temperature: 0,
       system: SYSTEM_PROMPT,
       messages: [{ role: "user", content: userContent }]
     })
@@ -792,7 +801,8 @@ function parseExtractedJSON(raw) {
   if (firstBrace >= 0 && lastBrace > firstBrace) cleaned = cleaned.slice(firstBrace, lastBrace + 1);
   const parsed = JSON.parse(cleaned);
   if (!parsed.questions || !Array.isArray(parsed.questions)) throw new Error("Malformed response: missing questions array.");
-  parsed.questions = parsed.questions.map((q, i) => ({ id: q.id || `q${i + 1}`, ...q }));
+  parsed.questions = parsed.questions.map((q, i) => cleanQuestion({ id: q.id || `q${i + 1}`, ...q }));
+  parsed.answerKey = parsed.answerKey && typeof parsed.answerKey === "object" ? parsed.answerKey : {};
   if (!parsed.availableSubjects) parsed.availableSubjects = [...new Set(parsed.questions.map((q) => q.subject).filter(Boolean))];
   if (!parsed.availableYears) parsed.availableYears = [...new Set(parsed.questions.map((q) => q.year).filter(Boolean))];
   return parsed;
@@ -875,25 +885,405 @@ async function withRetry(fn, { retries = 2, baseDelayMs = 1500 } = {}) {
   }
   throw lastErr;
 }
-function readingOrderText(textContent, pageWidth) {
-  const items = (textContent.items || []).filter((it) => it.str && it.str.trim()).map((it) => ({ str: it.str, x: it.transform ? it.transform[4] : 0, y: it.transform ? it.transform[5] : 0 }));
-  if (items.length === 0) return "";
-  const mid = pageWidth / 2;
-  const left = items.filter((it) => it.x < mid);
-  const right = items.filter((it) => it.x >= mid);
-  if (left.length < items.length * 0.15 || right.length < items.length * 0.15) {
-    return cleanExtractedText(items.slice().sort((a, b) => b.y - a.y || a.x - b.x).map((it) => it.str).join(" "));
+function pageItems(textContent) {
+  return (textContent.items || []).filter((it) => typeof it.str === "string" && it.str.trim() && it.transform).map((it) => ({
+    str: it.str,
+    x: it.transform[4],
+    y: it.transform[5],
+    w: it.width || 0,
+    size: Math.hypot(it.transform[2], it.transform[3]) || it.height || 10
+  }));
+}
+function modalFontSize(items) {
+  const bins = /* @__PURE__ */ new Map();
+  items.forEach((it) => {
+    const k = Math.round(it.size * 2) / 2;
+    bins.set(k, (bins.get(k) || 0) + it.str.length);
+  });
+  let best = 10, bestN = -1;
+  bins.forEach((n, k) => {
+    if (n > bestN) {
+      bestN = n;
+      best = k;
+    }
+  });
+  return best;
+}
+function attachScripts(items) {
+  const taken = /* @__PURE__ */ new Set();
+  const units = items.map((it) => ({ ...it, prefix: "", post: "" }));
+  const byRef = new Map(items.map((it, i) => [it, units[i]]));
+  const hasMirror = (s, dir) => items.some((d) => d !== s && d.x <= s.x + s.w && d.x + d.w >= s.x && dir * (s.y - d.y) >= 0.8 * s.size && dir * (s.y - d.y) <= 2 * s.size && d.size >= 0.8 * s.size);
+  items.forEach((s) => {
+    if (s.str.trim().length > 6) return;
+    const root = items.find((r) => r !== s && /^[√∛∜]/.test(r.str.trimStart()) && Math.abs(r.x - (s.x + s.w)) <= 0.5 * s.size && s.y - r.y > 0.05 * s.size && s.y - r.y < 0.9 * s.size && s.size < r.size * 0.95);
+    if (root) {
+      const u = units[items.indexOf(root)];
+      u.prefix += `^{${s.str.trim()}}`;
+      taken.add(s);
+      return;
+    }
+    let best = null, bestGap = Infinity;
+    items.forEach((n) => {
+      if (n === s || taken.has(n) || n.size < s.size * 1.08) return;
+      const gap = s.x - (n.x + n.w);
+      if (gap < -0.3 * s.size || gap > 0.5 * s.size) return;
+      const dy = s.y - n.y;
+      if (Math.abs(dy) < 0.15 * n.size || Math.abs(dy) > 0.9 * n.size) return;
+      if (Math.abs(gap) < bestGap) {
+        best = n;
+        bestGap = Math.abs(gap);
+      }
+    });
+    if (best) {
+      const dy = s.y - best.y;
+      if (hasMirror(s, dy > 0 ? 1 : -1)) return;
+      const u = units[items.indexOf(best)];
+      u.post += (dy > 0 ? "^{" : "_{") + s.str.trim() + "}";
+      taken.add(s);
+    }
+  });
+  return units.filter((u, i) => !taken.has(items[i]));
+}
+function clusterLines(items, body) {
+  const lines = [];
+  items.slice().sort((a, b) => b.y - a.y || a.x - b.x).forEach((it) => {
+    const tol = 0.45 * Math.min(it.size, body);
+    let best = null, bd = Infinity;
+    for (const L of lines) {
+      const d = Math.abs(L.y - it.y);
+      if (d <= tol && d < bd) {
+        best = L;
+        bd = d;
+      }
+    }
+    if (best) {
+      best.items.push(it);
+      best.y = (best.y * (best.items.length - 1) + it.y) / best.items.length;
+    } else lines.push({ y: it.y, items: [it] });
+  });
+  lines.forEach(measureLine);
+  return lines;
+}
+function measureLine(L) {
+  L.x0 = Math.min(...L.items.map((i) => i.x));
+  L.x1 = Math.max(...L.items.map((i) => i.x + i.w));
+}
+function lineText(items) {
+  const arr = items.slice().sort((a, b) => a.x - b.x);
+  let out = "", prevEnd = null, prevSize = 10;
+  arr.forEach((it) => {
+    const t = (it.prefix || "") + it.str + (it.post || "");
+    if (prevEnd !== null) {
+      const gap = it.x - prevEnd;
+      if (gap > 0.12 * Math.max(it.size, prevSize) && !/\s$/.test(out) && !/^\s/.test(t)) out += " ";
+    }
+    out += t;
+    prevEnd = it.x + it.w;
+    prevSize = it.size;
+  });
+  return out.replace(/[ \t]+/g, " ").trim();
+}
+function segmentsOf(L, body) {
+  const its = L.items.slice().sort((a, b) => a.x - b.x);
+  const segs = [];
+  let cur = [its[0]];
+  for (let i = 1; i < its.length; i++) {
+    if (its[i].x - (its[i - 1].x + its[i - 1].w) > 1.5 * body) {
+      segs.push(cur);
+      cur = [];
+    }
+    cur.push(its[i]);
   }
-  const readTopToBottom = (arr) => arr.slice().sort((a, b) => b.y - a.y || a.x - b.x).map((it) => it.str).join(" ");
-  return cleanExtractedText([readTopToBottom(left), readTopToBottom(right)].filter(Boolean).join(" "));
+  segs.push(cur);
+  return segs.map((items) => ({ items, line: L, x0: Math.min(...items.map((i) => i.x)), x1: Math.max(...items.map((i) => i.x + i.w)) }));
+}
+function joinFractions(lines, body, colWidth) {
+  let changed = true, guard = 0;
+  while (changed && guard++ < 300) {
+    changed = false;
+    for (const L of lines) {
+      if (L.dead || L.items.length === 0) continue;
+      const near = (m, up) => !m.dead && m !== L && m.items.length && (up ? m.y > L.y && m.y - L.y <= 1.2 * body : m.y < L.y && L.y - m.y <= 1.2 * body);
+      const narrow = (s) => s.x1 - s.x0 <= 0.6 * colWidth;
+      const us = lines.filter((m) => near(m, true)).flatMap((m) => segmentsOf(m, body)).filter(narrow);
+      const ds = lines.filter((m) => near(m, false)).flatMap((m) => segmentsOf(m, body)).filter(narrow);
+      if (!us.length || !ds.length) continue;
+      const its = L.items.slice().sort((a, b) => a.x - b.x);
+      const gaps = [[-Infinity, its[0].x]];
+      for (let k = 0; k < its.length - 1; k++) gaps.push([its[k].x + its[k].w, its[k + 1].x]);
+      gaps.push([its[its.length - 1].x + its[its.length - 1].w, Infinity]);
+      let found = null;
+      for (const u of us) {
+        for (const d of ds) {
+          const overlap = Math.min(u.x1, d.x1) - Math.max(u.x0, d.x0);
+          const minW = Math.min(u.x1 - u.x0, d.x1 - d.x0);
+          if (overlap < 0.6 * minW) continue;
+          const fx0 = Math.min(u.x0, d.x0), fx1 = Math.max(u.x1, d.x1);
+          if (gaps.some(([g0, g1]) => fx0 >= g0 - 3 && fx1 <= g1 + 3)) {
+            found = [u, d, fx0, fx1];
+            break;
+          }
+        }
+        if (found) break;
+      }
+      if (found) {
+        const [u, d, fx0, fx1] = found;
+        L.items.push({ str: `\u27E6${lineText(u.items)} \u2044 ${lineText(d.items)}\u27E7`, x: fx0, w: fx1 - fx0, size: body, y: L.y, prefix: "", post: "" });
+        measureLine(L);
+        [u, d].forEach((seg) => {
+          seg.line.items = seg.line.items.filter((i) => !seg.items.includes(i));
+          if (seg.line.items.length === 0) seg.line.dead = true;
+          else measureLine(seg.line);
+        });
+        changed = true;
+        break;
+      }
+    }
+  }
+}
+function joinInlineFractions(lines, body, colWidth) {
+  const mathy = (t) => t.length <= 10 && (t.match(/[A-Za-z]/g) || []).length <= 2;
+  const isLabel = (i) => /^\(?[A-Ea-e][.)]?$/.test(i.str.trim());
+  for (const L of lines) {
+    if (L.dead || !L.items.length) continue;
+    for (const D of lines) {
+      if (D.dead || D === L || !D.items.length || !(D.y < L.y && L.y - D.y <= 1.15 * body)) continue;
+      const plans = D.items.map((den) => {
+        const dt = lineText([den]);
+        if (!mathy(dt) || den.w > 0.15 * colWidth) return null;
+        const dc = den.x + den.w / 2;
+        const cands = L.items.filter((i) => !isLabel(i) && i.str.trim().length <= 12 && !/^[+\-−×=±]/.test(i.str.trim()) && Math.abs(i.x + i.w / 2 - dc) <= 0.2 * Math.max(i.w, den.w, 2) + 1);
+        return cands.length === 1 ? { den, dt, num: cands[0] } : null;
+      });
+      if (plans.some((p) => !p) || new Set(plans.map((p) => p.num)).size !== plans.length) continue;
+      plans.forEach(({ den, dt, num }) => {
+        L.items = L.items.filter((i) => i !== num);
+        L.items.push({ str: `\u27E6${lineText([num])} \u2044 ${dt}\u27E7`, x: num.x, w: num.w, size: body, y: L.y, prefix: "", post: "" });
+      });
+      measureLine(L);
+      D.items = [];
+      D.dead = true;
+    }
+  }
+}
+function splitColumns(items, pageWidth) {
+  const mid = pageWidth / 2;
+  const left = items.filter((it) => it.x < mid), right = items.filter((it) => it.x >= mid);
+  const crossing = items.filter((it) => it.x < mid - 8 && it.x + it.w > mid + 8).length;
+  if (left.length < items.length * 0.15 || right.length < items.length * 0.15 || crossing > items.length * 0.04) return [items];
+  const buckets = /* @__PURE__ */ new Map();
+  right.filter((it) => /^\(?\d{1,3}[.)](\s|$)/.test(it.str.trim())).forEach((it) => {
+    const k = Math.round(it.x / 4);
+    buckets.set(k, (buckets.get(k) || 0) + 1);
+  });
+  return Math.max(0, ...buckets.values()) >= 3 ? [left, right] : [items];
+}
+function readingOrderText(textContent, pageWidth) {
+  const items = pageItems(textContent);
+  if (items.length === 0) return "";
+  const body = modalFontSize(items);
+  const cols = splitColumns(items, pageWidth);
+  const text = cols.map((col) => {
+    const lines = clusterLines(attachScripts(col), body);
+    const colWidth = pageWidth / cols.length;
+    joinFractions(lines, body, colWidth);
+    joinInlineFractions(lines, body, colWidth);
+    return lines.filter((L) => !L.dead).sort((a, b) => b.y - a.y).map((L) => lineText(L.items)).filter(Boolean).join("\n");
+  }).join("\n");
+  return cleanExtractedText(text);
 }
 function cleanExtractedText(text) {
   if (!text) return text;
   let cleaned = text.replace(/[\u00AD\u200B\u200C\u200D\u2060\u2061\u2062\u2063\u2064\uFEFF]/g, "");
-  cleaned = cleaned.replace(/(.{3,120}?)\1+/g, "$1");
+  cleaned = cleaned.replace(/(.{6,120}?)\1+/g, (m, unit) => /[A-Za-z]{2,}/.test(unit) || unit.includes("=") ? unit : m);
   return cleaned;
 }
-async function loadPdfPagesText(file, onProgress, maxPages = 200, renderImages = false) {
+function mathSignals(text) {
+  const m = (text || "").match(/[√∛∜∑∫∏∞≤≥≠≈±∈∉⊂⊆∪∩∅ℝℕℤℚℂΔθαβγδεζηλμπρσφψωΩΣΠ→⇒⇔∂²³⁴⁵⁶⁷⁸⁹]|⟦|\^\{|_\{|\b(?:sin|cos|tan|log|ln|lim)\b/g);
+  return m ? m.length : 0;
+}
+function parseAnswerKeyText(text) {
+  const key = {};
+  let rest = String(text || "");
+  rest = rest.replace(/\(?\bQ?\s*(\d{1,3})\s*[–—-]\s*Q?\s*(\d{1,3})\)?[\s:]*((?:[A-Ea-e](?=[\s,;]|$)[\s,;]*){2,})/g, (m, a, b, letters) => {
+    const from = Number(a), to = Number(b);
+    const arr = letters.match(/[A-Ea-e]/g) || [];
+    if (to >= from && arr.length === to - from + 1) {
+      arr.forEach((l, i) => {
+        key[from + i] = l.toUpperCase();
+      });
+      return " ";
+    }
+    return m;
+  });
+  const pairs = [...rest.matchAll(/(?:^|[\s,;(])(?:Q\.?\s*)?(\d{1,3})\s*[.):\-–—=]?\s*\(?([A-Ea-e])\)?(?=$|[\s,;.)])/gm)];
+  if (pairs.length >= 5) pairs.forEach((p) => {
+    if (!key[Number(p[1])]) key[Number(p[1])] = p[2].toUpperCase();
+  });
+  return key;
+}
+function looksLikeExplicitKeyPage(text) {
+  return /\banswer\s*key\b|\bmark(?:ing)?\s*scheme\b|\banswers?\s+(?:and|&)\s+(?:solutions?|explanations?)\b/i.test(text || "");
+}
+function isMostlyKey(text) {
+  const lines = String(text || "").split("\n").filter((l) => l.trim());
+  if (lines.length < 3) return false;
+  return lines.filter((l) => l.length > 100).length / lines.length <= 0.25;
+}
+function parseQNumber(n) {
+  const m = String(n === void 0 || n === null ? "" : n).match(/\d+/);
+  return m ? parseInt(m[0], 10) : null;
+}
+const normWords = (s) => String(s || "").toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu, " ").split(/\s+/).filter((w) => w.length > 1);
+function dropEchoedPassage(q) {
+  if (!q.passage || typeof q.passage !== "string") return q;
+  const pw = normWords(q.passage), tw = normWords(q.questionText);
+  const { passage, ...rest } = q;
+  if (pw.length === 0) return rest;
+  if (tw.length === 0) return { ...rest, questionText: q.passage };
+  const pSet = new Set(pw);
+  const covered = tw.filter((w) => pSet.has(w)).length / tw.length;
+  const flat = (s) => String(s).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const contains = flat(q.passage).includes(flat(q.questionText)) || flat(q.questionText).includes(flat(q.passage));
+  if (contains || covered >= 0.7 && pw.length <= 60) {
+    return { ...rest, questionText: pw.length > tw.length ? q.passage : q.questionText };
+  }
+  return q;
+}
+function wrapMathOption(text) {
+  if (typeof text !== "string" || text.includes("$")) return text;
+  if (text.length <= 80 && /\\[A-Za-z]+|\^|_\{|\^\{/.test(text)) return `$${text}$`;
+  return text;
+}
+function scrubHints(t) {
+  if (typeof t !== "string") return t;
+  return t.replace(/⟦\s*([^⟦⟧]*?)\s*⁄\s*([^⟦⟧]*?)\s*⟧/g, "($1)/($2)");
+}
+const UNSURE_EXPLANATION = /re-?check|re-?read|typo|hmm|\bwait[,. ]|let me (re|try|check)|source text|seems (wrong|incorrect)|not sure|doesn'?t match/i;
+function cleanQuestion(q) {
+  let out = { ...q };
+  ["questionText", "passage", "explanation"].forEach((k) => {
+    if (typeof out[k] === "string") out[k] = scrubHints(out[k]);
+  });
+  out.number = parseQNumber(out.number);
+  out.options = (Array.isArray(out.options) ? out.options : []).map((o, i) => ({
+    label: String(o && o.label || String.fromCharCode(65 + i)).trim().charAt(0).toUpperCase(),
+    text: wrapMathOption(scrubHints(String((o && o.text) === void 0 || (o && o.text) === null ? "" : o.text)))
+  }));
+  out.correctOption = String(out.correctOption || "").trim().charAt(0).toUpperCase();
+  out.check = (Array.isArray(out.check) ? out.check : out.check ? [out.check] : []).map(String).filter((s) => s.trim());
+  out = dropEchoedPassage(out);
+  if (UNSURE_EXPLANATION.test(out.explanation || "")) out.check = [...out.check, "The explanation sounds unsure \u2014 double-check this question"];
+  if (out.options.length < 2) out.check = [...out.check, "Fewer than two options were read"];
+  return out;
+}
+function collectAnswerKey(pages, results) {
+  const key = {};
+  pages.forEach((p) => {
+    if (looksLikeExplicitKeyPage(p.text) && isMostlyKey(p.text)) {
+      Object.entries(parseAnswerKeyText(p.text)).forEach(([n, l]) => {
+        key[n] = l;
+      });
+    }
+  });
+  (results || []).forEach((r) => {
+    if (!r.hasKeyPage) return;
+    Object.entries(r.answerKey || {}).forEach(([k, v]) => {
+      const n = parseQNumber(k), L = String(v || "").trim().charAt(0).toUpperCase();
+      if (n && /^[A-E]$/.test(L) && !key[n]) key[n] = L;
+    });
+  });
+  return key;
+}
+function applyAnswerKey(questions, key) {
+  const total = Object.keys(key || {}).length;
+  const result = { questions, entries: total, matched: 0, differs: 0, skipped: "" };
+  if (!total) return result;
+  const seen = /* @__PURE__ */ new Map();
+  questions.forEach((q) => {
+    const n = parseQNumber(q.number);
+    if (n) seen.set(n, (seen.get(n) || 0) + 1);
+  });
+  if ([...seen.values()].some((c) => c > 1)) {
+    result.skipped = "question numbers repeat in this PDF, so the answer key can't be matched safely";
+    return result;
+  }
+  result.questions = questions.map((q) => {
+    const n = parseQNumber(q.number), k = n ? key[n] : null;
+    if (!k) return { ...q, answerSource: "ai" };
+    if (!(q.options || []).some((o) => o.label === k)) {
+      return { ...q, answerSource: "ai", check: [...q.check || [], `The answer key gives ${k}, which isn't one of the options read`] };
+    }
+    result.matched++;
+    if (q.correctOption === k || !q.correctOption) return { ...q, correctOption: k, answerSource: "key" };
+    result.differs++;
+    const note = `The PDF's answer key gives ${k}. Working it out automatically reached ${q.correctOption}, so this one is marked to double-check.`;
+    return {
+      ...q,
+      correctOption: k,
+      answerSource: "key",
+      aiAnswer: q.correctOption,
+      explanation: q.explanation ? `${note}
+
+${q.explanation}` : note,
+      check: [...q.check || [], `Answer key says ${k}; the AI worked out ${q.correctOption} \u2014 check which is right`]
+    };
+  });
+  return result;
+}
+function shrinkImage(dataUrl, maxEdge = 1e3, quality = 0.7) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, maxEdge / Math.max(img.width, img.height));
+      const c = document.createElement("canvas");
+      c.width = Math.round(img.width * k);
+      c.height = Math.round(img.height * k);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      resolve(c.toDataURL("image/jpeg", quality));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+function pagesIntro(pages) {
+  const pics = pages.some((p) => p.image);
+  return "Extract every question from the page(s) below into the JSON described in your instructions." + (pics ? " Pages marked (picture attached) come with a picture: the picture is the source of truth for the maths, and the text is only a cross-check." : "") + "\n\n" + pages.map((p) => `--- Page ${p.pageNumber}${p.image ? " (picture attached)" : ""} ---
+${p.text}`).join("\n\n");
+}
+const imageData = (p) => p.image.split(",")[1];
+function openAIContent(pages) {
+  const c = [{ type: "text", text: pagesIntro(pages) }];
+  pages.forEach((p) => {
+    if (p.image) {
+      c.push({ type: "text", text: `Picture of page ${p.pageNumber}:` });
+      c.push({ type: "image_url", image_url: { url: p.image, detail: "high" } });
+    }
+  });
+  return c;
+}
+function geminiParts(pages) {
+  const parts = [{ text: SYSTEM_PROMPT + "\n\n" + pagesIntro(pages) }];
+  pages.forEach((p) => {
+    if (p.image) {
+      parts.push({ text: `Picture of page ${p.pageNumber}:` });
+      parts.push({ inline_data: { mime_type: "image/jpeg", data: imageData(p) } });
+    }
+  });
+  return parts;
+}
+function anthropicContent(pages) {
+  const c = [{ type: "text", text: pagesIntro(pages) }];
+  pages.forEach((p) => {
+    if (p.image) {
+      c.push({ type: "text", text: `Picture of page ${p.pageNumber}:` });
+      c.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: imageData(p) } });
+    }
+  });
+  return c;
+}
+async function loadPdfPagesText(file, onProgress, maxPages = 200, imageMode = "none") {
   const arrayBuffer = await file.arrayBuffer();
   window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
   const pdf = await window.pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -904,18 +1294,20 @@ async function loadPdfPagesText(file, onProgress, maxPages = 200, renderImages =
     let text = "";
     try {
       const textContent = await page.getTextContent();
-      const baseViewport = page.getViewport({ scale: 1 });
-      text = readingOrderText(textContent, baseViewport.width);
+      text = readingOrderText(textContent, page.getViewport({ scale: 1 }).width);
     } catch (e) {
     }
+    const wantImage = imageMode === "all" || imageMode === "auto" && mathSignals(text) >= 3 && !(looksLikeExplicitKeyPage(text) && isMostlyKey(text));
     let image = null;
-    if (renderImages) {
-      const viewport = page.getViewport({ scale: 1.5 });
+    if (wantImage) {
+      const base = page.getViewport({ scale: 1 });
+      const scale = Math.min(2.5, 1568 / Math.max(base.width, base.height));
+      const viewport = page.getViewport({ scale });
       const canvas = document.createElement("canvas");
       canvas.width = viewport.width;
       canvas.height = viewport.height;
       await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-      image = canvas.toDataURL("image/jpeg", 0.75);
+      image = canvas.toDataURL("image/jpeg", 0.8);
     }
     pages.push({ pageNumber: i, text, image });
     onProgress && onProgress(i, total);
@@ -1114,7 +1506,7 @@ function SettingsModal({ state, setState, onClose, push }) {
   const [showHelp, setShowHelp] = useState(false);
   const [pagesPerRequest, setPagesPerRequest] = useState(state.pagesPerRequest || 2);
   const [slowMode, setSlowMode] = useState(!!state.slowMode);
-  const [sendPageImages, setSendPageImages] = useState(!!state.sendPageImages);
+  const [readMode, setReadMode] = useState(state.readMode || (state.sendPageImages ? "images" : "auto"));
   const [confirmWipe, setConfirmWipe] = useState(false);
   const [liveModels, setLiveModels] = useState(null);
   const [modelsLoading, setModelsLoading] = useState(false);
@@ -1153,14 +1545,14 @@ function SettingsModal({ state, setState, onClose, push }) {
   const storageLabel = storageBytes > 1024 ? `${(storageBytes / 1024).toFixed(1)} KB` : `${storageBytes} B`;
   const save = () => {
     const m = model || modelOptions[0];
-    setState((s) => ({ ...s, apiKey: apiKey.trim(), provider, model: m, pagesPerRequest: Number(pagesPerRequest), slowMode, sendPageImages }));
+    setState((s) => ({ ...s, apiKey: apiKey.trim(), provider, model: m, pagesPerRequest: Number(pagesPerRequest), slowMode, readMode, sendPageImages: readMode === "images" }));
     push("Settings saved");
     onClose();
   };
   const resetDefaults = () => {
     setPagesPerRequest(2);
     setSlowMode(false);
-    setSendPageImages(false);
+    setReadMode("auto");
     push("Extraction settings reset to defaults");
   };
   const wipeAll = () => {
@@ -1206,7 +1598,7 @@ function SettingsModal({ state, setState, onClose, push }) {
       style: { border: "1px solid var(--rule)" }
     },
     modelOptions.map((m) => /* @__PURE__ */ React.createElement("option", { key: m, value: m }, m))
-  ), liveModels ? modelConfirmedLive ? /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--correct)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "check-circle-2", size: 11 }), " Confirmed live from ", provider === "openai" ? "OpenAI" : "Google", " \u2014 this model definitely exists right now.") : /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 11 }), " This model didn't show up in your account's live list \u2014 it may still work (some models don't always list), or your key may not have access to it yet. Your choice is kept either way.") : modelsError ? /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--wrong)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 11 }), " ", modelsError, " Showing our best guess below \u2014 check again once your key is in.") : /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, "Showing common defaults \u2014 add your key below and check to see what's actually live.")), /* @__PURE__ */ React.createElement("div", { className: "mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5" }, /* @__PURE__ */ React.createElement("label", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, provider === "openai" ? "OpenAI API key" : provider === "anthropic" ? "Claude API key" : "Gemini API key"), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 leading-relaxed", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("strong", { style: { color: "var(--ink)" } }, "Maths and science papers:"), " pick a stronger model (for example ", /* @__PURE__ */ React.createElement("em", null, "gpt-4o"), ", a Gemini ", /* @__PURE__ */ React.createElement("em", null, "Pro"), " model, or Claude ", /* @__PURE__ */ React.createElement("em", null, "Sonnet"), "). \u201CMini\u201D, \u201Cflash-lite\u201D and other small models misread formulas far more often."), liveModels ? modelConfirmedLive ? /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--correct)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "check-circle-2", size: 11 }), " Confirmed live from ", provider === "openai" ? "OpenAI" : "Google", " \u2014 this model definitely exists right now.") : /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 11 }), " This model didn't show up in your account's live list \u2014 it may still work (some models don't always list), or your key may not have access to it yet. Your choice is kept either way.") : modelsError ? /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5 flex items-center gap-1", style: { color: "var(--wrong)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 11 }), " ", modelsError, " Showing our best guess below \u2014 check again once your key is in.") : /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, "Showing common defaults \u2014 add your key below and check to see what's actually live.")), /* @__PURE__ */ React.createElement("div", { className: "mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5" }, /* @__PURE__ */ React.createElement("label", { className: "text-xs font-semibold uppercase tracking-wide", style: { color: "var(--ink-soft)" } }, provider === "openai" ? "OpenAI API key" : provider === "anthropic" ? "Claude API key" : "Gemini API key"), /* @__PURE__ */ React.createElement(
     "button",
     {
       type: "button",
@@ -1238,24 +1630,24 @@ function SettingsModal({ state, setState, onClose, push }) {
       style: { border: "1px solid var(--rule)" }
     },
     [1, 2, 4, 6, 10, 20].map((n) => /* @__PURE__ */ React.createElement("option", { key: n, value: n }, n, " page", n > 1 ? "s" : ""))
-  ), /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, "The app sends your PDF to the AI in small groups of pages instead of all at once. A lower number is slower overall, but if one group has a problem, only that small group is affected \u2014 not the whole document.")), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl p-4 mt-4 flex items-start gap-3", style: { background: "var(--gold-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "image", size: 15, className: "mt-0.5 shrink-0", style: { color: "var(--gold)" } }), /* @__PURE__ */ React.createElement("span", { className: "text-xs leading-relaxed", style: { color: "var(--ink)" } }, /* @__PURE__ */ React.createElement("strong", null, "Diagrams are handled automatically."), " The app reads text first and flags questions that genuinely need a picture, then goes back for just those specific pages \u2014 never the whole document, and never a page that looks like an answer key.")), /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("p", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, "The app sends your PDF to the AI in small groups of pages instead of all at once. A lower number is slower overall, but if one group has a problem, only that small group is affected \u2014 not the whole document.")), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl p-4 mt-4 flex items-start gap-3", style: { background: "var(--gold-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "image", size: 15, className: "mt-0.5 shrink-0", style: { color: "var(--gold)" } }), /* @__PURE__ */ React.createElement("span", { className: "text-xs leading-relaxed", style: { color: "var(--ink)" } }, /* @__PURE__ */ React.createElement("strong", null, "Diagrams are handled automatically."), " The app reads text first and flags questions that genuinely need a picture, then goes back for just those specific pages \u2014 never the whole document, and never a page that looks like an answer key.")), /* @__PURE__ */ React.createElement("div", { className: "mt-3" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-2 flex items-center gap-1.5", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "eye", size: 13 }), " How to read pages"), /* @__PURE__ */ React.createElement("div", { className: "space-y-2", role: "radiogroup", "aria-label": "How to read pages" }, [
+    { id: "auto", title: "Auto (recommended)", desc: "Reads the text, and also looks at a picture of any page with maths or formulas. Scanned PDFs are detected automatically." },
+    { id: "text", title: "Text only", desc: "Fastest and cheapest. Fine for plain-text subjects, but maths (fractions, roots, powers) can come out wrong." },
+    { id: "images", title: "Pictures of every page", desc: "Slowest and costs most. Best for scans, handwriting and diagram-heavy papers." }
+  ].map((o) => /* @__PURE__ */ React.createElement(
     "button",
     {
+      key: o.id,
       type: "button",
-      onClick: () => setSendPageImages((v) => !v),
-      className: "w-full text-left rounded-xl p-4 mt-3 flex items-start gap-3 transition",
-      style: { border: "1px solid var(--rule)" }
+      role: "radio",
+      "aria-checked": readMode === o.id,
+      onClick: () => setReadMode(o.id),
+      className: "w-full text-left rounded-xl px-3.5 py-3 transition",
+      style: readMode === o.id ? { border: "1.5px solid var(--gold)", background: "var(--gold-soft)" } : { border: "1px solid var(--rule)" }
     },
-    /* @__PURE__ */ React.createElement(
-      "span",
-      {
-        className: "w-5 h-5 rounded-md flex items-center justify-center shrink-0 mt-0.5",
-        style: sendPageImages ? { background: "var(--gold)", color: "#fff" } : { border: "1px solid var(--rule)" }
-      },
-      sendPageImages && /* @__PURE__ */ React.createElement(Icon, { name: "check", size: 13, strokeWidth: 3 })
-    ),
-    /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 font-semibold text-[14px]" }, /* @__PURE__ */ React.createElement(Icon, { name: "eye", size: 14 }), " Also send page images to the AI"), /* @__PURE__ */ React.createElement("span", { className: "block text-xs mt-1 leading-relaxed", style: { color: "var(--ink-soft)" } }, "Off by default on purpose \u2014 ", /* @__PURE__ */ React.createElement("strong", null, "in direct side-by-side testing on real documents, text-only came out both faster and more accurate"), " than sending images, likely because image requests are far heavier and more likely to hit your API key's rate or size limits, causing more pages to fail. Only turn this on if a specific PDF's text-only result comes out clearly wrong, and expect it to be noticeably slower."))
-  ), /* @__PURE__ */ React.createElement(
+    /* @__PURE__ */ React.createElement("div", { className: "text-sm font-semibold" }, o.title),
+    /* @__PURE__ */ React.createElement("div", { className: "text-xs mt-0.5 leading-relaxed", style: { color: "var(--ink-soft)" } }, o.desc)
+  )))), /* @__PURE__ */ React.createElement(
     "button",
     {
       type: "button",
@@ -1289,7 +1681,9 @@ function QuestionEditor({ question, onSave, onClose, onDelete }) {
       ...q,
       subject: String(q.subject || "").trim() || "General",
       year: String(q.year || "").trim() || "Unknown",
-      passage: String(q.passage || "").trim() ? q.passage : void 0
+      passage: String(q.passage || "").trim() ? q.passage : void 0,
+      check: []
+      // saving counts as having reviewed it
     });
   };
   return /* @__PURE__ */ React.createElement(Modal, { onClose, wide: true }, /* @__PURE__ */ React.createElement("div", { className: "p-6" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mb-4" }, /* @__PURE__ */ React.createElement("h3", { className: "serif text-lg font-semibold" }, "Fix this question"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, "aria-label": "Close", className: "w-8 h-8 rounded-full flex items-center justify-center hover:opacity-70", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 14 }))), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-3" }, /* @__PURE__ */ React.createElement(Field, { label: "Subject" }, /* @__PURE__ */ React.createElement("input", { value: q.subject || "", onChange: (e) => set({ subject: e.target.value }), className: "w-full rounded-lg px-3 py-2 text-sm", style: inputStyle })), /* @__PURE__ */ React.createElement(Field, { label: "Year" }, /* @__PURE__ */ React.createElement("input", { value: q.year || "", onChange: (e) => set({ year: e.target.value }), className: "w-full rounded-lg px-3 py-2 text-sm", style: inputStyle }))), /* @__PURE__ */ React.createElement(Field, { label: "Passage (optional)" }, /* @__PURE__ */ React.createElement("textarea", { rows: 3, value: q.passage || "", onChange: (e) => set({ passage: e.target.value }), className: "w-full rounded-lg px-3 py-2 text-sm", style: inputStyle })), /* @__PURE__ */ React.createElement(Field, { label: "Question" }, /* @__PURE__ */ React.createElement("textarea", { rows: 3, value: q.questionText || "", onChange: (e) => set({ questionText: e.target.value }), className: "w-full rounded-lg px-3 py-2 text-sm", style: inputStyle })), /* @__PURE__ */ React.createElement("div", { className: "mb-3" }, /* @__PURE__ */ React.createElement("span", { className: "block text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink-soft)" } }, "Options"), /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, q.options.map((o, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "flex items-center gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "mono text-xs font-bold w-7 h-7 rounded-full flex items-center justify-center shrink-0", style: { background: q.correctOption === o.label ? "var(--correct-soft)" : "var(--paper)", border: "1px solid var(--rule)", color: q.correctOption === o.label ? "var(--correct)" : "var(--ink)" } }, o.label), /* @__PURE__ */ React.createElement("input", { value: o.text || "", onChange: (e) => setOpt(i, e.target.value), "aria-label": `Option ${o.label}`, className: "flex-1 rounded-lg px-3 py-2 text-sm", style: inputStyle }))))), /* @__PURE__ */ React.createElement(Field, { label: "Correct answer" }, /* @__PURE__ */ React.createElement("select", { value: q.correctOption || "", onChange: (e) => set({ correctOption: e.target.value }), className: "w-full rounded-lg px-3 py-2 text-sm", style: inputStyle }, !q.options.some((o) => o.label === q.correctOption) && /* @__PURE__ */ React.createElement("option", { value: q.correctOption || "" }, q.correctOption || "\u2014 choose \u2014", " (not an option)"), q.options.map((o) => /* @__PURE__ */ React.createElement("option", { key: o.label, value: o.label }, o.label)))), /* @__PURE__ */ React.createElement(Field, { label: "Explanation" }, /* @__PURE__ */ React.createElement("textarea", { rows: 3, value: q.explanation || "", onChange: (e) => set({ explanation: e.target.value }), className: "w-full rounded-lg px-3 py-2 text-sm", style: inputStyle })), /* @__PURE__ */ React.createElement("p", { className: "text-[11px] mb-4", style: { color: "var(--ink-soft)" } }, "Maths goes between dollar signs, e.g. $x^2 + 3$."), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2" }, onDelete && (confirmDel ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("button", { onClick: () => onDelete(q.id), className: "text-xs font-semibold px-3 py-2 rounded-lg", style: { background: "var(--wrong)", color: "#fff" } }, "Yes, delete"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmDel(false), className: "text-xs px-3 py-2 rounded-lg", style: { border: "1px solid var(--rule)" } }, "Keep")) : /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmDel(true), className: "text-xs font-medium px-3 py-2 rounded-lg flex items-center gap-1.5", style: { color: "var(--wrong)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "trash-2", size: 13 }), " Delete")), /* @__PURE__ */ React.createElement("div", { className: "flex-1" }), /* @__PURE__ */ React.createElement("button", { onClick: onClose, className: "px-4 py-2 rounded-lg text-sm font-medium", style: { border: "1px solid var(--rule)" } }, "Cancel"), /* @__PURE__ */ React.createElement("button", { onClick: save, className: "px-4 py-2 rounded-lg text-sm font-semibold", style: { background: "var(--ink)", color: "var(--paper)" } }, "Save"))));
@@ -1373,17 +1767,22 @@ function UploadScreen({ state, setState, push }) {
     setError("");
     setProcessing(true);
     try {
-      let sendImages = !!state.sendPageImages;
+      const readMode = state.readMode || (state.sendPageImages ? "images" : "auto");
+      let imageMode = readMode === "images" ? "all" : readMode === "text" ? "none" : "auto";
       setStage("Reading PDF pages...");
-      let loaded = await loadPdfPagesText(file, (i, total) => setStage(`Reading page ${i} of ${total}...`), 200, sendImages);
+      let loaded = await loadPdfPagesText(file, (i, total) => setStage(`Reading page ${i} of ${total}...`), 200, imageMode);
       const totalChars = loaded.pages.reduce((n, p) => n + (p.text || "").replace(/\s/g, "").length, 0);
-      if (!sendImages && totalChars < loaded.pages.length * 40) {
-        sendImages = true;
+      if (imageMode !== "all" && totalChars < loaded.pages.length * 40) {
+        imageMode = "all";
         setStage("Looks like a scanned PDF \u2014 reading the page images instead...");
-        loaded = await loadPdfPagesText(file, (i, total) => setStage(`Scanning page ${i} of ${total}...`), 200, true);
+        loaded = await loadPdfPagesText(file, (i, total) => setStage(`Scanning page ${i} of ${total}...`), 200, "all");
       }
       const { pdf, pages } = loaded;
-      const groupSize = Math.max(1, sendImages ? Math.min(2, Number(state.pagesPerRequest) || 2) : Number(state.pagesPerRequest) || 2);
+      const picturePages = pages.filter((p) => p.image).length;
+      const sendImages = picturePages > 0;
+      if (sendImages && imageMode === "auto") setStage(`${picturePages} page${picturePages > 1 ? "s" : ""} with maths found \u2014 reading ${picturePages > 1 ? "them" : "it"} as pictures too...`);
+      const wantedGroup = Math.max(1, Number(state.pagesPerRequest) || 2);
+      const groupSize = sendImages ? Math.min(2, wantedGroup) : wantedGroup;
       const groups = smartChunk(pages, groupSize);
       const skipped = [];
       const CONCURRENCY = state.slowMode ? 1 : 3;
@@ -1393,6 +1792,7 @@ function UploadScreen({ state, setState, push }) {
           const parsed = parseExtractedJSON(raw);
           const sourcePages = group.map((p) => p.pageNumber);
           parsed.questions = parsed.questions.map((q) => ({ ...q, sourcePages }));
+          parsed.hasKeyPage = group.some((p) => looksLikeExplicitKeyPage(p.text) && isMostlyKey(p.text));
           return parsed;
         }, { retries: 3, baseDelayMs: state.slowMode ? 3e3 : 1500 });
       }, (done, total) => {
@@ -1414,6 +1814,9 @@ function UploadScreen({ state, setState, push }) {
       }
       setStage("Sorting questions by subject and year...");
       const bank = mergeBanks(results);
+      setStage("Checking answers against the answer key...");
+      const keyResult = applyAnswerKey(bank.questions, collectAnswerKey(pages, results));
+      bank.questions = keyResult.questions;
       const MAX_DIAGRAM_PAGES = 20;
       const diagramPages = /* @__PURE__ */ new Set();
       for (const q of bank.questions) {
@@ -1427,9 +1830,13 @@ function UploadScreen({ state, setState, push }) {
         }
       }
       const pageThumbs = {};
+      for (const p of pages.filter((pg) => pg.image).slice(0, 60)) {
+        pageThumbs[p.pageNumber] = await shrinkImage(p.image, 1e3, 0.7);
+        p.image = null;
+      }
       if (diagramPages.size > 0) {
         setStage(`Capturing ${diagramPages.size} diagram${diagramPages.size > 1 ? "s" : ""}...`);
-        const pageList = [...diagramPages];
+        const pageList = [...diagramPages].filter((pn) => !pageThumbs[pn]);
         await runPool(pageList, 3, async (pn) => {
           try {
             pageThumbs[pn] = await renderPageThumb(pdf, pn);
@@ -1454,7 +1861,9 @@ ${detail}`);
           push(`Found ${bank.questions.length} questions \u2014 ${skipped.length} of ${groups.length} parts failed: ${uniqueMessages[0]}`, { tone: "save", duration: 7e3 });
         }
       } else {
-        push(`Found ${bank.questions.length} questions`, { tone: "save" });
+        const flagged = bank.questions.filter((q) => (q.check || []).length).length;
+        const keyNote = keyResult.entries ? keyResult.skipped ? ` \xB7 answer key not applied (${keyResult.skipped})` : ` \xB7 answer key applied to ${keyResult.matched}` : "";
+        push(`Found ${bank.questions.length} questions${keyNote}${flagged ? ` \xB7 ${flagged} to double-check` : ""}`, { tone: "save", duration: flagged ? 7e3 : void 0 });
       }
     } catch (e) {
       console.error(e);
@@ -1965,7 +2374,7 @@ function ExamScreen({ state, setState, push, onFinish }) {
   const answeredCount = Object.keys(test.answers).length;
   const timeLabel = test.mode === "exam" ? fmtTime(test.remainingSeconds) : fmtTime(test.elapsedSeconds || 0);
   const timeCritical = test.mode === "exam" && test.remainingSeconds <= 60;
-  return /* @__PURE__ */ React.createElement("div", { className: "max-w-6xl mx-auto px-4 py-6 fade-up" }, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl px-5 py-3.5 flex items-center justify-between flex-wrap gap-3 mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: test.mode === "exam" ? "var(--flag-soft)" : "var(--correct-soft)", color: test.mode === "exam" ? "var(--flag)" : "var(--correct)" } }, test.mode === "exam" ? "Exam mode" : "Study mode"), /* @__PURE__ */ React.createElement("span", { className: "text-sm font-medium", style: { color: "var(--ink-soft)" } }, "Question ", test.currentIndex + 1, " of ", test.questions.length), /* @__PURE__ */ React.createElement("span", { className: "hidden sm:inline text-xs", style: { color: "var(--ink-soft)" } }, "\xB7 ", answeredCount, " answered")), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("div", { role: "timer", "aria-label": "Time", className: "flex items-center gap-1.5 mono text-sm font-semibold px-3 py-1.5 rounded-lg", style: { color: timeCritical ? "var(--wrong)" : "var(--ink)", background: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: test.mode === "exam" ? "timer" : "clock", size: 14 }), timeLabel), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmFinish(true), className: "text-xs font-semibold px-3.5 py-1.5 rounded-full", style: { background: "var(--wrong)", color: "#fff" } }, "Finish"))), /* @__PURE__ */ React.createElement("div", { className: "grid lg:grid-cols-[1fr_260px] gap-5" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 sm:p-7" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-4 flex-wrap" }, /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: "var(--paper)", color: "var(--ink-soft)", border: "1px solid var(--rule)" } }, q.subject), /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: "var(--paper)", color: "var(--ink-soft)", border: "1px solid var(--rule)" } }, q.year), q.section && /* @__PURE__ */ React.createElement("span", { className: "text-[11px]", style: { color: "var(--ink-soft)" } }, q.section), test.mode === "study" && /* @__PURE__ */ React.createElement("button", { onClick: () => setEditing(true), className: "ml-auto text-[11px] font-medium flex items-center gap-1 px-2.5 py-1 rounded-full hover:opacity-80", style: { border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 11 }), " Fix this question")), q.passage && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl p-4 mb-5 text-[14.5px] leading-relaxed", style: { background: "var(--paper)", border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-semibold uppercase tracking-wide mb-1.5", style: { color: "var(--gold)" } }, "Reading passage"), /* @__PURE__ */ React.createElement(MathText, { text: q.passage })), /* @__PURE__ */ React.createElement(PageImageViewer, { question: q, bank: state.bank }), /* @__PURE__ */ React.createElement("div", { className: "serif text-[19px] leading-relaxed mb-6" }, /* @__PURE__ */ React.createElement(MathText, { text: q.questionText })), /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5", role: "radiogroup", "aria-label": "Answer options" }, q.options.map((opt) => {
+  return /* @__PURE__ */ React.createElement("div", { className: "max-w-6xl mx-auto px-4 py-6 fade-up" }, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl px-5 py-3.5 flex items-center justify-between flex-wrap gap-3 mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: test.mode === "exam" ? "var(--flag-soft)" : "var(--correct-soft)", color: test.mode === "exam" ? "var(--flag)" : "var(--correct)" } }, test.mode === "exam" ? "Exam mode" : "Study mode"), /* @__PURE__ */ React.createElement("span", { className: "text-sm font-medium", style: { color: "var(--ink-soft)" } }, "Question ", test.currentIndex + 1, " of ", test.questions.length), /* @__PURE__ */ React.createElement("span", { className: "hidden sm:inline text-xs", style: { color: "var(--ink-soft)" } }, "\xB7 ", answeredCount, " answered")), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("div", { role: "timer", "aria-label": "Time", className: "flex items-center gap-1.5 mono text-sm font-semibold px-3 py-1.5 rounded-lg", style: { color: timeCritical ? "var(--wrong)" : "var(--ink)", background: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: test.mode === "exam" ? "timer" : "clock", size: 14 }), timeLabel), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmFinish(true), className: "text-xs font-semibold px-3.5 py-1.5 rounded-full", style: { background: "var(--wrong)", color: "#fff" } }, "Finish"))), /* @__PURE__ */ React.createElement("div", { className: "grid lg:grid-cols-[1fr_260px] gap-5" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 sm:p-7" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-4 flex-wrap" }, /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: "var(--paper)", color: "var(--ink-soft)", border: "1px solid var(--rule)" } }, q.subject), q.year && q.year !== "Unknown" && /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: "var(--paper)", color: "var(--ink-soft)", border: "1px solid var(--rule)" } }, q.year), q.section && /* @__PURE__ */ React.createElement("span", { className: "text-[11px]", style: { color: "var(--ink-soft)" } }, q.section), test.mode === "study" && /* @__PURE__ */ React.createElement("button", { onClick: () => setEditing(true), className: "ml-auto text-[11px] font-medium flex items-center gap-1 px-2.5 py-1 rounded-full hover:opacity-80", style: { border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 11 }), " Fix this question")), test.mode === "study" && (q.check || []).length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl px-3.5 py-2.5 mb-4 text-[12.5px] leading-snug flex items-start gap-2", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 14, className: "mt-0.5 shrink-0" }), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("strong", null, "This question may have been misread."), " ", (q.check || []).join(" \xB7 "), ". Compare it with the original page, or fix it.")), q.passage && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl p-4 mb-5 text-[14.5px] leading-relaxed", style: { background: "var(--paper)", border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-semibold uppercase tracking-wide mb-1.5", style: { color: "var(--gold)" } }, "Reading passage"), /* @__PURE__ */ React.createElement(MathText, { text: q.passage })), /* @__PURE__ */ React.createElement(PageImageViewer, { question: q, bank: state.bank }), /* @__PURE__ */ React.createElement("div", { className: "serif text-[19px] leading-relaxed mb-6" }, /* @__PURE__ */ React.createElement(MathText, { text: q.questionText })), /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5", role: "radiogroup", "aria-label": "Answer options" }, q.options.map((opt) => {
     const isSelected = selected === opt.label;
     const isCorrectAns = opt.label === q.correctOption;
     let style = { border: "1px solid var(--rule)" };
@@ -1995,7 +2404,7 @@ function ExamScreen({ state, setState, push, onFinish }) {
       /* @__PURE__ */ React.createElement("span", { className: "text-[14.5px] leading-snug pt-0.5 flex-1" }, /* @__PURE__ */ React.createElement(MathText, { text: opt.text })),
       icon && /* @__PURE__ */ React.createElement(Icon, { name: icon, size: 17, className: "mt-0.5 shrink-0", style: { color: icon === "check-circle-2" ? "var(--correct)" : "var(--wrong)" } })
     );
-  })), test.mode === "study" && selected !== void 0 && /* @__PURE__ */ React.createElement("details", { className: "mt-5 rounded-xl overflow-hidden", style: { border: "1px solid var(--rule)" }, open: true }, /* @__PURE__ */ React.createElement("summary", { className: "px-4 py-3 text-sm font-semibold cursor-pointer flex items-center gap-2", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "lightbulb", size: 14 }), " Explanation"), /* @__PURE__ */ React.createElement("div", { className: "px-4 py-3.5 text-[14px] leading-relaxed", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: q.explanation || "No explanation provided." })))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mt-4 gap-2" }, /* @__PURE__ */ React.createElement(
+  })), test.mode === "study" && selected !== void 0 && /* @__PURE__ */ React.createElement("details", { className: "mt-5 rounded-xl overflow-hidden", style: { border: "1px solid var(--rule)" }, open: true }, /* @__PURE__ */ React.createElement("summary", { className: "px-4 py-3 text-sm font-semibold cursor-pointer flex items-center gap-2", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "lightbulb", size: 14 }), " Explanation", q.answerSource && /* @__PURE__ */ React.createElement("span", { className: "ml-auto text-[10.5px] font-medium", style: { color: "var(--ink-soft)" } }, q.answerSource === "key" ? "Answer from the PDF's key" : "Answer worked out by AI")), /* @__PURE__ */ React.createElement("div", { className: "px-4 py-3.5 text-[14px] leading-relaxed", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: q.explanation || "No explanation provided." })))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mt-4 gap-2" }, /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: () => goto(test.currentIndex - 1),
