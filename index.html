@@ -2722,12 +2722,23 @@ function ExamScreen({ state, setState, push, onFinish }) {
     /* @__PURE__ */ React.createElement(Icon, { name: "flag", size: 14 }),
     " ",
     test.flagged.includes(q.id) ? "Flagged" : "Flag for review"
-  ), /* @__PURE__ */ React.createElement(
+  ), test.currentIndex === test.questions.length - 1 ? (
+    // last question: the way forward is to hand it in (same confirmation as the Finish button)
+    /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        onClick: () => setConfirmFinish(true),
+        className: "px-4 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-1.5",
+        style: { background: "var(--correct)", color: "#fff" }
+      },
+      "Submit ",
+      /* @__PURE__ */ React.createElement(Icon, { name: "check", size: 15 })
+    )
+  ) : /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: () => goto(test.currentIndex + 1),
-      disabled: test.currentIndex === test.questions.length - 1,
-      className: "px-4 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5 disabled:opacity-30",
+      className: "px-4 py-2.5 rounded-xl text-sm font-medium flex items-center gap-1.5",
       style: { background: "var(--ink)", color: "var(--paper)" }
     },
     "Next ",
