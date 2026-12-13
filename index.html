@@ -119,6 +119,26 @@
      which throws the popup off-screen. Keep fields at 16px on phones. */
   @media (max-width: 640px){ input:not([type=range]):not([type=checkbox]):not([type=file]), textarea, select { font-size: 16px !important; } }
 </style>
+<script>
+  // Chrome/Edge/Android fire "beforeinstallprompt" very early — keep hold of it
+  // so the app can show its own Install button later.
+  window.__installEvent = null;
+  window.addEventListener("beforeinstallprompt", function(e){
+    e.preventDefault(); window.__installEvent = e;
+    window.dispatchEvent(new Event("omnicbt-installable"));
+  });
+  window.addEventListener("appinstalled", function(){ window.__installEvent = null; });
+</script>
+<script>
+  // Chrome/Edge/Android fire "beforeinstallprompt" very early — keep hold of it
+  // so the app can show its own Install button later.
+  window.__installEvent = null;
+  window.addEventListener("beforeinstallprompt", function(e){
+    e.preventDefault(); window.__installEvent = e;
+    window.dispatchEvent(new Event("omnicbt-installable"));
+  });
+  window.addEventListener("appinstalled", function(){ window.__installEvent = null; });
+</script>
 </head>
 <body>
 <div id="root">
@@ -221,8 +241,8 @@ MATHS FORMAT
 QUESTION NUMBERS AND ANSWERS
 - "number" is the question's own printed number, as an integer. Always fill it when a number is printed.
 - If a page shows an answer key or marking scheme (a table or list of letters per question number), copy every answer you can read into "answerKey" as {"<number>": "<letter>"}. For a row such as "Q1\u2013Q10  B B A A \u2026" write one entry per number. An answer-key page is NOT a set of questions: never turn its rows into questions.
-- "correctOption": if the key is visible, use it. Otherwise work the question out step by step, check the result by substituting back, and only then answer. If you are still not sure, give your best answer and add "answer unverified" to "check".
-- "explanation": a short, clean worked solution. Never write notes to yourself ("re-checking", "typo?", "hmm"). If the question looks wrong or inconsistent, say so in "check" and keep the explanation to what you can justify.
+- "correctOption": if the key is visible, use it. Otherwise work the question out step by step, check the result by substituting back, and only then answer. If you are still not sure, give your best answer anyway \u2014 do NOT put a note about your own working in "check" ("check" is only for things you could not READ, or a question that looks wrong).
+- "explanation": a short, clean worked solution \u2014 at most two short sentences (about 40 words). Never write notes to yourself ("re-checking", "typo?", "hmm"). If the question looks wrong or inconsistent, say so in "check" and keep the explanation to what you can justify.
 - "passage": ONLY text shared by several questions (a comprehension passage) or the sentence an underlined word comes from. NEVER copy the question itself, or any part of it, into "passage".
 
 OTHER RULES
@@ -677,98 +697,265 @@ function ToastStack({ toasts }) {
     t.msg
   )));
 }
-async function callOpenAI({ apiKey, model, pages, sendImages }) {
-  var _a, _b, _c, _d, _e;
-  const content = openAIContent(pages);
-  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+const PROVIDER_NAMES = { openai: "OpenAI", gemini: "Google Gemini", anthropic: "Anthropic (Claude)" };
+async function apiFetch(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch (e) {
+    const err = new Error("network");
+    err.network = true;
+    throw err;
+  }
+}
+function capFromError(txt) {
+  const m = String(txt || "").match(/at most (\d{3,6})|> (\d{3,6}), which is the maximum|to (\d{3,6}) \(exclusive\)|maximum (?:allowed )?(?:number of )?(?:output )?tokens[^0-9]{0,40}(\d{3,6})/i);
+  if (!m) return 0;
+  const n = Number(m[1] || m[2] || m[3] || m[4]);
+  return m[3] ? n - 1 : n;
+}
+function apiErrorInfo(err, provider) {
+  const name = PROVIDER_NAMES[provider] || "The AI provider";
+  const status = err && err.status;
+  const raw = String(err && err.message || "");
+  const t = raw.toLowerCase();
+  if (err && err.network) return { fatal: true, message: `Couldn't reach ${name}. Check your internet connection (and that nothing is blocking it), then try again.` };
+  if (status === 401 || /api key not valid|invalid api key|incorrect api key|api_key_invalid|invalid x-api-key|invalid_api_key/.test(t))
+    return { fatal: true, message: `${name} rejected your API key. Open Settings, paste the key again (no spaces), and check it really belongs to ${name}.` };
+  if (/insufficient_quota|exceeded your current quota|out of credit|credit balance|billing|payment required/.test(t) || status === 402)
+    return { fatal: true, message: `Your ${name} account is out of credit or quota. Add credit or check your plan, then try again.` };
+  if (status === 403)
+    return { fatal: true, message: `${name} says this key isn't allowed to do that (permission denied). Check the key's permissions and that billing is set up.` };
+  if (status === 404 || /model.{0,40}(not found|does not exist|not supported|unavailable)|no access to (the )?model|is not found for api version/.test(t))
+    return { fatal: true, message: `${name} can't use the model \u201C${err && err.model || "selected"}\u201D with this key (not found, or no access). Pick another model in Settings.` };
+  if (status === 400 && /image|vision|multimodal|modalit|media|content.?type/.test(t))
+    return { fatal: true, message: `This model can't read page images. Pick a vision-capable model in Settings, or switch \u201CHow to read pages\u201D to Text only.` };
+  if (status === 400)
+    return { fatal: true, message: `${name} rejected the request: ${raw.replace(/^.*?\(\d+\):\s*/, "").slice(0, 220)}` };
+  if (status === 429 && provider === "gemini" && /limit:\s*0/.test(t))
+    return { fatal: true, message: `Your Gemini plan has no quota for this model. Pick another model or enable billing.` };
+  if (status === 429) return { fatal: false, message: `${name} is rate-limiting requests \u2014 slowing down and retrying.` };
+  return { fatal: false, message: raw };
+}
+async function throwApiError(res, provider, model) {
+  const errText = await res.text().catch(() => "");
+  const err = new Error(`${PROVIDER_NAMES[provider] || "API"} error (${res.status}): ${errText.slice(0, 300)}`);
+  err.status = res.status;
+  err.model = model;
+  err.retryAfter = res.headers.get("retry-after");
+  const info = apiErrorInfo(err, provider);
+  err.fatal = info.fatal;
+  err.friendly = info.message;
+  throw err;
+}
+async function postJSON(send, makeBody, tokens = 16e3) {
+  let res = await send(makeBody(tokens, false));
+  if (res.status === 400) {
+    const txt = await res.clone().text().catch(() => "");
+    const swap = /max_completion_tokens/.test(txt);
+    const cap = capFromError(txt);
+    if (swap || cap && cap < tokens) res = await send(makeBody(cap && cap < tokens ? cap : tokens, swap));
+  }
+  return res;
+}
+async function callOpenAI({ apiKey, model, pages, focus }) {
+  const send = (body) => apiFetch("https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
-    body: JSON.stringify({
-      model: model || "gpt-4o-mini",
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: SYSTEM_PROMPT },
-        { role: "user", content }
-      ],
-      max_tokens: 16e3
-    })
+    body: JSON.stringify(body)
   });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    const err = new Error(`OpenAI API error (${res.status}): ${errText.slice(0, 300)}`);
-    err.status = res.status;
-    err.retryAfter = res.headers.get("retry-after");
-    throw err;
-  }
+  const res = await postJSON(send, (tokens, swap) => ({
+    model: model || "gpt-4o-mini",
+    response_format: { type: "json_object" },
+    messages: [{ role: "system", content: SYSTEM_PROMPT }, { role: "user", content: openAIContent(pages, focus) }],
+    [swap ? "max_completion_tokens" : "max_tokens"]: tokens
+  }));
+  if (!res.ok) await throwApiError(res, "openai", model);
   const data = await res.json();
-  if (((_b = (_a = data == null ? void 0 : data.choices) == null ? void 0 : _a[0]) == null ? void 0 : _b.finish_reason) === "length") {
-    throw new Error('Response was cut off before finishing (ran out of output space) \u2014 try a smaller "pages read at once" setting.');
-  }
-  const text = (_e = (_d = (_c = data == null ? void 0 : data.choices) == null ? void 0 : _c[0]) == null ? void 0 : _d.message) == null ? void 0 : _e.content;
+  const choice = data && data.choices && data.choices[0];
+  const text = choice && choice.message && choice.message.content;
   if (!text) throw new Error("No content returned from OpenAI.");
-  return text;
+  return { text, truncated: !!choice && choice.finish_reason === "length" };
 }
-async function callGemini({ apiKey, model, pages, sendImages }) {
-  var _a, _b, _c, _d, _e, _f;
+async function callGemini({ apiKey, model, pages, focus }) {
   const m = model || "gemini-3.6-flash";
-  const parts = geminiParts(pages);
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+  const send = (body) => apiFetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
     method: "POST",
-    // Key goes in a header, not the web address, so it doesn't end up in
-    // browser history or server logs.
+    // Key goes in a header, not the web address, so it doesn't end up in browser history or server logs.
     headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts }],
-      generationConfig: { response_mime_type: "application/json", maxOutputTokens: 16e3, temperature: 0 }
-    })
+    body: JSON.stringify(body)
   });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    const err = new Error(`Gemini API error (${res.status}): ${errText.slice(0, 300)}`);
-    err.status = res.status;
-    err.retryAfter = res.headers.get("retry-after");
-    throw err;
-  }
+  const res = await postJSON(send, (tokens) => ({
+    contents: [{ role: "user", parts: geminiParts(pages, focus) }],
+    generationConfig: { response_mime_type: "application/json", maxOutputTokens: tokens, temperature: 0 }
+  }));
+  if (!res.ok) await throwApiError(res, "gemini", m);
   const data = await res.json();
-  if (((_b = (_a = data == null ? void 0 : data.candidates) == null ? void 0 : _a[0]) == null ? void 0 : _b.finishReason) === "MAX_TOKENS") {
-    throw new Error('Response was cut off before finishing (ran out of output space) \u2014 try a smaller "pages read at once" setting.');
-  }
-  const text = (_f = (_e = (_d = (_c = data == null ? void 0 : data.candidates) == null ? void 0 : _c[0]) == null ? void 0 : _d.content) == null ? void 0 : _e.parts) == null ? void 0 : _f.map((p) => p.text).join("");
+  const cand = data && data.candidates && data.candidates[0];
+  const text = cand && cand.content && cand.content.parts ? cand.content.parts.map((p) => p.text).filter(Boolean).join("") : "";
   if (!text) throw new Error("No content returned from Gemini.");
-  return text;
+  return { text, truncated: !!cand && cand.finishReason === "MAX_TOKENS" };
 }
-async function callAnthropic({ apiKey, model, pages, sendImages }) {
-  const userContent = anthropicContent(pages);
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
+async function callAnthropic({ apiKey, model, pages, focus }) {
+  const send = (body) => apiFetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-      "anthropic-dangerous-direct-browser-access": "true"
-    },
-    body: JSON.stringify({
-      model: model || "claude-sonnet-4-6",
-      max_tokens: 16e3,
-      temperature: 0,
-      system: SYSTEM_PROMPT,
-      messages: [{ role: "user", content: userContent }]
-    })
+    headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" },
+    body: JSON.stringify(body)
   });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    const err = new Error(`Claude API error (${res.status}): ${errText.slice(0, 300)}`);
-    err.status = res.status;
-    err.retryAfter = res.headers.get("retry-after");
-    throw err;
-  }
+  const res = await postJSON(send, (tokens) => ({
+    model: model || "claude-sonnet-4-6",
+    max_tokens: tokens,
+    temperature: 0,
+    system: SYSTEM_PROMPT,
+    messages: [{ role: "user", content: anthropicContent(pages, focus) }]
+  }));
+  if (!res.ok) await throwApiError(res, "anthropic", model);
   const data = await res.json();
-  if ((data == null ? void 0 : data.stop_reason) === "max_tokens") {
-    throw new Error('Response was cut off before finishing (ran out of output space) \u2014 try a smaller "pages read at once" setting.');
-  }
-  const text = ((data == null ? void 0 : data.content) || []).map((c) => c.text).filter(Boolean).join("");
+  const text = (data && data.content ? data.content : []).map((c) => c.text).filter(Boolean).join("");
   if (!text) throw new Error("No content returned from Claude.");
-  return text;
+  return { text, truncated: !!data && data.stop_reason === "max_tokens" };
+}
+function callProvider(provider, args) {
+  return provider === "openai" ? callOpenAI(args) : provider === "anthropic" ? callAnthropic(args) : callGemini(args);
+}
+function tinyTestImage() {
+  const c = document.createElement("canvas");
+  c.width = c.height = 16;
+  const g = c.getContext("2d");
+  g.fillStyle = "#fff";
+  g.fillRect(0, 0, 16, 16);
+  g.fillStyle = "#000";
+  g.fillRect(4, 4, 8, 8);
+  return c.toDataURL("image/png");
+}
+async function pingProvider({ provider, apiKey, model, vision }) {
+  const img = vision ? tinyTestImage() : null;
+  const prompt = "Reply with the single word OK.";
+  if (provider === "openai") {
+    const content = [{ type: "text", text: prompt }];
+    if (img) content.push({ type: "image_url", image_url: { url: img } });
+    const send = (body) => apiFetch("https://api.openai.com/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` }, body: JSON.stringify(body) });
+    const res = await postJSON(send, (tokens, swap) => ({ model: model || "gpt-4o-mini", messages: [{ role: "user", content }], [swap ? "max_completion_tokens" : "max_tokens"]: 16 }), 16);
+    if (!res.ok) await throwApiError(res, "openai", model);
+  } else if (provider === "anthropic") {
+    const content = [{ type: "text", text: prompt }];
+    if (img) content.push({ type: "image", source: { type: "base64", media_type: "image/png", data: img.split(",")[1] } });
+    const send = (body) => apiFetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" }, body: JSON.stringify(body) });
+    const res = await postJSON(send, () => ({ model: model || "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content }] }), 16);
+    if (!res.ok) await throwApiError(res, "anthropic", model);
+  } else {
+    const m = model || "gemini-3.6-flash";
+    const parts = [{ text: prompt }];
+    if (img) parts.push({ inline_data: { mime_type: "image/png", data: img.split(",")[1] } });
+    const send = (body) => apiFetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey }, body: JSON.stringify(body) });
+    const res = await postJSON(send, () => ({ contents: [{ role: "user", parts }], generationConfig: { maxOutputTokens: 16 } }), 16);
+    if (!res.ok) await throwApiError(res, "gemini", m);
+  }
+}
+async function checkApiAccess({ provider, apiKey, model, vision }) {
+  try {
+    await pingProvider({ provider, apiKey, model, vision });
+  } catch (e) {
+    const info = apiErrorInfo(e, provider);
+    if (info.fatal) {
+      const err = new Error(info.message);
+      err.setup = true;
+      throw err;
+    }
+  }
+}
+async function withRetry(fn, { retries = 2, baseDelayMs = 1500 } = {}) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      if (e.fatal || e.cancelled) throw e;
+      if (attempt < retries) {
+        const isRateLimit = e.status === 429;
+        const serverWait = Number(e.retryAfter) * 1e3;
+        const wait = isRateLimit ? serverWait > 0 ? serverWait : baseDelayMs * Math.pow(2, attempt + 1) : baseDelayMs;
+        await new Promise((r) => setTimeout(r, wait));
+      }
+    }
+  }
+  throw lastErr;
+}
+const LATEX_ESCAPE_CLASH = new Set("bar beta begin binom bigcap bigcup bigl bigr bigg biggl biggr Bigl Bigr bigoplus bigotimes bigvee bigwedge bf bmod boldsymbol bot because backslash boxed bullet big Big frac forall flat fbox fcolorbox ne neq neg nu nabla ni notin not nmid nleq ngeq nless ngtr nsubseteq nsim ncong nparallel nvdash nexists newline nolimits rho right rightarrow rightleftharpoons rightharpoonup rangle rfloor rceil ref rm restriction text textbf textit textrm textstyle texttt theta times tan tanh to therefore tau tilde top triangle tfrac tbinom thinspace thickspace tiny tag".split(" "));
+function repairJSONEscapes(text) {
+  return String(text).replace(/\\(u[0-9a-fA-F]{4}|[\\"\/]|([bfnrt])([A-Za-z]*)|[\s\S])/g, (m, esc, c, rest) => {
+    if (esc.length === 5 && esc[0] === "u") return m;
+    if (esc === "\\" || esc === '"' || esc === "/") return m;
+    if (c) {
+      if (LATEX_ESCAPE_CLASH.has(c + rest)) return "\\\\" + c + rest;
+      return m;
+    }
+    return "\\\\" + esc;
+  });
+}
+function salvageQuestions(text) {
+  const i = text.indexOf('"questions"');
+  if (i < 0) return [];
+  const start = text.indexOf("[", i);
+  if (start < 0) return [];
+  const out = [];
+  let depth = 0, inStr = false, esc = false, objStart = -1;
+  for (let p = start + 1; p < text.length; p++) {
+    const ch = text[p];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) objStart = p;
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0 && objStart >= 0) {
+        const chunk2 = text.slice(objStart, p + 1);
+        try {
+          out.push(JSON.parse(repairJSONEscapes(chunk2)));
+        } catch (e) {
+        }
+        objStart = -1;
+      }
+    } else if (ch === "]" && depth === 0) break;
+  }
+  return out;
+}
+function parseExtractedJSON(raw, { truncated = false } = {}) {
+  const cleaned = String(raw || "").trim().replace(/^```json/i, "").replace(/^```/, "").replace(/```$/, "").trim();
+  const firstBrace = cleaned.indexOf("{"), lastBrace = cleaned.lastIndexOf("}");
+  const body = firstBrace >= 0 && lastBrace > firstBrace ? cleaned.slice(firstBrace, lastBrace + 1) : cleaned;
+  let parsed = null, partial = !!truncated;
+  try {
+    parsed = JSON.parse(body);
+  } catch (e1) {
+    try {
+      parsed = JSON.parse(repairJSONEscapes(body));
+    } catch (e2) {
+      parsed = null;
+    }
+  }
+  if (!parsed || !Array.isArray(parsed.questions)) {
+    const qs = salvageQuestions(cleaned);
+    if (qs.length === 0) throw new Error(truncated ? "The reply ran out of room before the first question was finished." : "The AI's reply wasn't valid JSON and no questions could be recovered from it.");
+    const t = cleaned.match(/"title"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+    parsed = { title: t ? t[1] : void 0, questions: qs };
+    partial = true;
+  }
+  parsed.partial = partial;
+  parsed.questions = parsed.questions.filter((q) => q && typeof q === "object").map((q, i) => cleanQuestion({ id: q.id || `q${i + 1}`, ...q }));
+  parsed.answerKey = parsed.answerKey && typeof parsed.answerKey === "object" ? parsed.answerKey : {};
+  if (!parsed.availableSubjects) parsed.availableSubjects = [...new Set(parsed.questions.map((q) => q.subject).filter(Boolean))];
+  if (!parsed.availableYears) parsed.availableYears = [...new Set(parsed.questions.map((q) => q.year).filter(Boolean))];
+  return parsed;
 }
 async function fetchAvailableModels(provider, apiKey) {
   if (provider === "openai") {
@@ -792,20 +979,6 @@ async function fetchAvailableModels(provider, apiKey) {
     const data = await res.json();
     return (data.models || []).filter((m) => (m.supportedGenerationMethods || []).includes("generateContent") && m.name.includes("gemini")).map((m) => m.name.replace(/^models\//, "")).sort();
   }
-}
-function parseExtractedJSON(raw) {
-  let cleaned = raw.trim();
-  cleaned = cleaned.replace(/^```json/i, "").replace(/^```/, "").replace(/```$/, "").trim();
-  const firstBrace = cleaned.indexOf("{");
-  const lastBrace = cleaned.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) cleaned = cleaned.slice(firstBrace, lastBrace + 1);
-  const parsed = JSON.parse(cleaned);
-  if (!parsed.questions || !Array.isArray(parsed.questions)) throw new Error("Malformed response: missing questions array.");
-  parsed.questions = parsed.questions.map((q, i) => cleanQuestion({ id: q.id || `q${i + 1}`, ...q }));
-  parsed.answerKey = parsed.answerKey && typeof parsed.answerKey === "object" ? parsed.answerKey : {};
-  if (!parsed.availableSubjects) parsed.availableSubjects = [...new Set(parsed.questions.map((q) => q.subject).filter(Boolean))];
-  if (!parsed.availableYears) parsed.availableYears = [...new Set(parsed.questions.map((q) => q.year).filter(Boolean))];
-  return parsed;
 }
 function titleCase(str) {
   return str.replace(/\S+/g, (w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase());
@@ -867,23 +1040,6 @@ async function runPool(items, limit, worker, onSettle) {
   }
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runner));
   return results;
-}
-async function withRetry(fn, { retries = 2, baseDelayMs = 1500 } = {}) {
-  let lastErr;
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      return await fn();
-    } catch (e) {
-      lastErr = e;
-      if (attempt < retries) {
-        const isRateLimit = e.status === 429;
-        const serverWait = Number(e.retryAfter) * 1e3;
-        const wait = isRateLimit ? serverWait > 0 ? serverWait : baseDelayMs * Math.pow(2, attempt + 1) : baseDelayMs;
-        await new Promise((r) => setTimeout(r, wait));
-      }
-    }
-  }
-  throw lastErr;
 }
 function pageItems(textContent) {
   return (textContent.items || []).filter((it) => typeof it.str === "string" && it.str.trim() && it.transform).map((it) => ({
@@ -1161,6 +1317,16 @@ function scrubHints(t) {
   return t.replace(/⟦\s*([^⟦⟧]*?)\s*⁄\s*([^⟦⟧]*?)\s*⟧/g, "($1)/($2)");
 }
 const UNSURE_EXPLANATION = /re-?check|re-?read|typo|hmm|\bwait[,. ]|let me (re|try|check)|source text|seems (wrong|incorrect)|not sure|doesn'?t match/i;
+const UNVERIFIED_NOTE = /unverif|not (?:fully |entirely )?(?:sure|certain|verified)|(?:couldn'?t|could not|cannot|can'?t) verify|uncertain (?:about )?(?:the )?answer/i;
+function stripUnsureSentences(text) {
+  if (typeof text !== "string" || !UNSURE_EXPLANATION.test(text)) return text;
+  const cuts = [0];
+  const re = /[.!?](?=\s+[A-Z$\\(])/g;
+  let m;
+  while (m = re.exec(text)) cuts.push(m.index + 1);
+  cuts.push(text.length);
+  return cuts.slice(0, -1).map((c, i) => text.slice(c, cuts[i + 1]).trim()).filter((x) => x && !UNSURE_EXPLANATION.test(x)).join(" ");
+}
 function cleanQuestion(q) {
   let out = { ...q };
   ["questionText", "passage", "explanation"].forEach((k) => {
@@ -1172,9 +1338,9 @@ function cleanQuestion(q) {
     text: wrapMathOption(scrubHints(String((o && o.text) === void 0 || (o && o.text) === null ? "" : o.text)))
   }));
   out.correctOption = String(out.correctOption || "").trim().charAt(0).toUpperCase();
-  out.check = (Array.isArray(out.check) ? out.check : out.check ? [out.check] : []).map(String).filter((s) => s.trim());
+  out.check = (Array.isArray(out.check) ? out.check : out.check ? [out.check] : []).map((x) => String(x).trim()).filter((x) => x && !UNVERIFIED_NOTE.test(x));
   out = dropEchoedPassage(out);
-  if (UNSURE_EXPLANATION.test(out.explanation || "")) out.check = [...out.check, "The explanation sounds unsure \u2014 double-check this question"];
+  out.explanation = stripUnsureSentences(out.explanation);
   if (out.options.length < 2) out.check = [...out.check, "Fewer than two options were read"];
   return out;
 }
@@ -1218,17 +1384,7 @@ function applyAnswerKey(questions, key) {
     result.matched++;
     if (q.correctOption === k || !q.correctOption) return { ...q, correctOption: k, answerSource: "key" };
     result.differs++;
-    const note = `The PDF's answer key gives ${k}. Working it out automatically reached ${q.correctOption}, so this one is marked to double-check.`;
-    return {
-      ...q,
-      correctOption: k,
-      answerSource: "key",
-      aiAnswer: q.correctOption,
-      explanation: q.explanation ? `${note}
-
-${q.explanation}` : note,
-      check: [...q.check || [], `Answer key says ${k}; the AI worked out ${q.correctOption} \u2014 check which is right`]
-    };
+    return { ...q, correctOption: k, answerSource: "key", aiAnswer: q.correctOption, explanation: "" };
   });
   return result;
 }
@@ -1247,14 +1403,15 @@ function shrinkImage(dataUrl, maxEdge = 1e3, quality = 0.7) {
     img.src = dataUrl;
   });
 }
-function pagesIntro(pages) {
+function pagesIntro(pages, focus) {
   const pics = pages.some((p) => p.image);
-  return "Extract every question from the page(s) below into the JSON described in your instructions." + (pics ? " Pages marked (picture attached) come with a picture: the picture is the source of truth for the maths, and the text is only a cross-check." : "") + "\n\n" + pages.map((p) => `--- Page ${p.pageNumber}${p.image ? " (picture attached)" : ""} ---
+  const only = focus && focus.length ? ` IMPORTANT: extract ONLY question number${focus.length > 1 ? "s" : ""} ${focus.join(", ")}. The other questions on these pages have already been read \u2014 ignore them. If a question starts on one page and its options continue on the next, include the complete options.` : "";
+  return (focus && focus.length ? "Extract the requested question(s) from the page(s) below into the JSON described in your instructions." : "Extract every question from the page(s) below into the JSON described in your instructions.") + only + (pics ? " Pages marked (picture attached) come with a picture: the picture is the source of truth for the maths, and the text is only a cross-check." : "") + "\n\n" + pages.map((p) => `--- Page ${p.pageNumber}${p.image ? " (picture attached)" : ""} ---
 ${p.text}`).join("\n\n");
 }
 const imageData = (p) => p.image.split(",")[1];
-function openAIContent(pages) {
-  const c = [{ type: "text", text: pagesIntro(pages) }];
+function openAIContent(pages, focus) {
+  const c = [{ type: "text", text: pagesIntro(pages, focus) }];
   pages.forEach((p) => {
     if (p.image) {
       c.push({ type: "text", text: `Picture of page ${p.pageNumber}:` });
@@ -1263,8 +1420,8 @@ function openAIContent(pages) {
   });
   return c;
 }
-function geminiParts(pages) {
-  const parts = [{ text: SYSTEM_PROMPT + "\n\n" + pagesIntro(pages) }];
+function geminiParts(pages, focus) {
+  const parts = [{ text: SYSTEM_PROMPT + "\n\n" + pagesIntro(pages, focus) }];
   pages.forEach((p) => {
     if (p.image) {
       parts.push({ text: `Picture of page ${p.pageNumber}:` });
@@ -1273,8 +1430,8 @@ function geminiParts(pages) {
   });
   return parts;
 }
-function anthropicContent(pages) {
-  const c = [{ type: "text", text: pagesIntro(pages) }];
+function anthropicContent(pages, focus) {
+  const c = [{ type: "text", text: pagesIntro(pages, focus) }];
   pages.forEach((p) => {
     if (p.image) {
       c.push({ type: "text", text: `Picture of page ${p.pageNumber}:` });
@@ -1690,25 +1847,39 @@ function QuestionEditor({ question, onSave, onClose, onDelete }) {
 }
 function BankReviewModal({ bank, setState, onClose, push }) {
   const [query, setQuery] = useState("");
-  const [onlyIssues, setOnlyIssues] = useState(false);
+  const [filter, setFilter] = useState("all");
   const [editingQ, setEditingQ] = useState(null);
-  const rows = bank.questions.map((q, i) => ({ q, number: i + 1, issues: bankIssues(q) }));
+  const [confirmClear, setConfirmClear] = useState(false);
+  const rows = bank.questions.map((q, i) => ({ q, number: q.number || i + 1, issues: bankIssues(q), keyDiffers: !!q.aiAnswer && q.aiAnswer !== q.correctOption }));
   const issueCount = rows.filter((r) => r.issues.length > 0).length;
+  const flagged = rows.filter((r) => (r.q.check || []).length > 0).length;
+  const diffCount = rows.filter((r) => r.keyDiffers).length;
   const needle = query.trim().toLowerCase();
   const shown = rows.filter(
-    (r) => (!onlyIssues || r.issues.length > 0) && (!needle || `${r.q.questionText} ${r.q.subject} ${r.q.year}`.toLowerCase().includes(needle))
+    (r) => (filter === "all" || filter === "issues" && r.issues.length > 0 || filter === "keydiff" && r.keyDiffers) && (!needle || `${r.q.questionText} ${r.q.subject} ${r.q.year}`.toLowerCase().includes(needle))
   );
-  return /* @__PURE__ */ React.createElement(Modal, { onClose, wide: true }, /* @__PURE__ */ React.createElement("div", { className: "p-6" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mb-1" }, /* @__PURE__ */ React.createElement("h3", { className: "serif text-lg font-semibold" }, "Review questions"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, "aria-label": "Close", className: "w-8 h-8 rounded-full flex items-center justify-center hover:opacity-70", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 14 }))), /* @__PURE__ */ React.createElement("p", { className: "text-xs mb-4", style: { color: "var(--ink-soft)" } }, "AI can misread a question or pick a wrong answer. Check anything that looks off \u2014 fixes are saved with the paper."), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-3 flex-wrap" }, /* @__PURE__ */ React.createElement("input", { value: query, onChange: (e) => setQuery(e.target.value), placeholder: "Search questions", "aria-label": "Search questions", className: "flex-1 min-w-[160px] rounded-lg px-3 py-2 text-sm", style: inputStyle }), /* @__PURE__ */ React.createElement(
+  const clearAll = () => {
+    setState((s) => {
+      if (!s.bank) return s;
+      const questions = s.bank.questions.map((q) => q.check && q.check.length ? { ...q, check: [] } : q);
+      const nb = { ...s.bank, questions };
+      const savedBanks = (s.savedBanks || []).map((e) => nb.savedId && e.id === nb.savedId ? { ...e, bank: { ...nb } } : e);
+      return { ...s, bank: nb, savedBanks };
+    });
+    setConfirmClear(false);
+    push("Flags cleared", { tone: "save" });
+  };
+  const chip = (id, label) => /* @__PURE__ */ React.createElement(
     "button",
     {
-      onClick: () => setOnlyIssues((v) => !v),
+      key: id,
+      onClick: () => setFilter(id),
       className: "text-xs font-medium px-3 py-2 rounded-lg",
-      style: onlyIssues ? { background: "var(--flag-soft)", color: "var(--flag)", border: "1px solid var(--flag)" } : { border: "1px solid var(--rule)" }
+      style: filter === id ? { background: "var(--flag-soft)", color: "var(--flag)", border: "1px solid var(--flag)" } : { border: "1px solid var(--rule)" }
     },
-    "Needs a look (",
-    issueCount,
-    ")"
-  )), /* @__PURE__ */ React.createElement("div", { className: "space-y-2 max-h-[52vh] overflow-y-auto scrollthin pr-1" }, shown.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "text-sm text-center py-8", style: { color: "var(--ink-soft)" } }, "Nothing matches."), shown.map(({ q, number, issues }) => /* @__PURE__ */ React.createElement("div", { key: q.id, className: "rounded-xl p-3 flex items-start gap-3", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 text-[11px] flex-wrap mb-1", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold", style: { color: "var(--ink)" } }, "Q", number), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", q.subject), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", q.year), /* @__PURE__ */ React.createElement("span", null, "\xB7 Answer: ", /* @__PURE__ */ React.createElement("strong", { style: { color: "var(--correct)" } }, q.correctOption || "?")), issues.length > 0 && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--flag-soft)", color: "var(--flag)" }, title: issues.join(" \xB7 ") }, issues[0], issues.length > 1 ? ` +${issues.length - 1}` : "")), /* @__PURE__ */ React.createElement("div", { className: "text-[13px] leading-snug line-clamp-2" }, String(q.questionText || "").replace(/\$/g, ""))), /* @__PURE__ */ React.createElement("button", { onClick: () => setEditingQ(q), className: "text-xs font-semibold px-3 py-1.5 rounded-lg shrink-0 flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 12 }), " Edit"))))), editingQ && /* @__PURE__ */ React.createElement(
+    label
+  );
+  return /* @__PURE__ */ React.createElement(Modal, { onClose, wide: true }, /* @__PURE__ */ React.createElement("div", { className: "p-6" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mb-1" }, /* @__PURE__ */ React.createElement("h3", { className: "serif text-lg font-semibold" }, "Review questions"), /* @__PURE__ */ React.createElement("button", { onClick: onClose, "aria-label": "Close", className: "w-8 h-8 rounded-full flex items-center justify-center hover:opacity-70", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 14 }))), /* @__PURE__ */ React.createElement("p", { className: "text-xs mb-3", style: { color: "var(--ink-soft)" } }, "The AI can misread a question. Anything it wasn't sure how to read is listed here with the reason \u2014 fixes are saved with the paper."), bank.missing && bank.missing.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl px-3.5 py-2.5 mb-3 text-[12.5px] leading-snug", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, /* @__PURE__ */ React.createElement("strong", null, "Couldn't read ", bank.missing.length, " question", bank.missing.length === 1 ? "" : "s", ":"), " Q", bank.missing.join(", Q"), ". They're in the PDF but the AI couldn't make them out \u2014 re-upload the PDF to try again."), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-3 flex-wrap" }, /* @__PURE__ */ React.createElement("input", { value: query, onChange: (e) => setQuery(e.target.value), placeholder: "Search questions", "aria-label": "Search questions", className: "flex-1 min-w-[160px] rounded-lg px-3 py-2 text-sm", style: inputStyle })), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-3 flex-wrap" }, chip("all", `All (${rows.length})`), chip("issues", `Needs a look (${issueCount})`), diffCount > 0 && chip("keydiff", `Key \u2260 AI (${diffCount})`), flagged > 0 && (confirmClear ? /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 ml-auto text-xs" }, /* @__PURE__ */ React.createElement("span", null, "Clear all ", flagged, " flags?"), /* @__PURE__ */ React.createElement("button", { onClick: clearAll, className: "font-semibold px-2.5 py-1.5 rounded-lg", style: { background: "var(--ink)", color: "var(--paper)" } }, "Yes"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmClear(false), className: "px-2.5 py-1.5 rounded-lg", style: { border: "1px solid var(--rule)" } }, "No")) : /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmClear(true), className: "ml-auto text-xs underline", style: { color: "var(--ink-soft)" } }, "Clear all flags"))), filter === "keydiff" && /* @__PURE__ */ React.createElement("p", { className: "text-[11.5px] mb-2", style: { color: "var(--ink-soft)" } }, "The AI's own working reached a different answer from the PDF's key. The key is used (it's the document's own answer) \u2014 these are only worth a glance if you suspect the key is wrong."), /* @__PURE__ */ React.createElement("div", { className: "space-y-2 max-h-[52vh] overflow-y-auto scrollthin pr-1" }, shown.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "text-sm text-center py-8", style: { color: "var(--ink-soft)" } }, "Nothing matches."), shown.map(({ q, number, issues, keyDiffers }) => /* @__PURE__ */ React.createElement("div", { key: q.id, className: "rounded-xl p-3", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start gap-3" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 text-[11px] flex-wrap mb-1", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold", style: { color: "var(--ink)" } }, "Q", number), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", q.subject), /* @__PURE__ */ React.createElement("span", null, "\xB7 Answer: ", /* @__PURE__ */ React.createElement("strong", { style: { color: "var(--correct)" } }, q.correctOption || "?"), q.answerSource === "key" ? " (key)" : ""), keyDiffers && /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--paper)", border: "1px solid var(--rule)" } }, "AI got ", q.aiAnswer)), /* @__PURE__ */ React.createElement("div", { className: "text-[13px] leading-snug line-clamp-2" }, /* @__PURE__ */ React.createElement(MathText, { text: String(q.questionText || "") }))), /* @__PURE__ */ React.createElement("button", { onClick: () => setEditingQ(q), className: "text-xs font-semibold px-3 py-1.5 rounded-lg shrink-0 flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 12 }), " Edit")), issues.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "mt-2 flex items-start gap-2" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-1.5 flex-1" }, issues.map((t, i) => /* @__PURE__ */ React.createElement("span", { key: i, className: "text-[11px] px-2 py-0.5 rounded-full", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, t))), (q.check || []).length > 0 && /* @__PURE__ */ React.createElement("button", { onClick: () => applyQuestionEdit(setState, { ...q, check: [] }), className: "text-[11px] font-semibold px-2.5 py-1 rounded-lg shrink-0", style: { border: "1px solid var(--rule)" } }, "Looks fine")))))), editingQ && /* @__PURE__ */ React.createElement(
     QuestionEditor,
     {
       question: editingQ,
@@ -1729,6 +1900,242 @@ function BankReviewModal({ bank, setState, onClose, push }) {
 function ResumeModal({ onResume, onDiscard, activeTest }) {
   const remaining = (activeTest == null ? void 0 : activeTest.mode) === "exam" ? fmtTime(activeTest.remainingSeconds) : fmtTime(activeTest.elapsedSeconds || 0);
   return /* @__PURE__ */ React.createElement(Modal, null, /* @__PURE__ */ React.createElement("div", { className: "p-7 text-center" }, /* @__PURE__ */ React.createElement("div", { className: "w-12 h-12 rounded-full mx-auto flex items-center justify-center mb-4", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "history", size: 22 })), /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold mb-1.5" }, "Unfinished test found"), /* @__PURE__ */ React.createElement("p", { className: "text-sm mb-5", style: { color: "var(--ink-soft)" } }, "You have a ", activeTest.mode === "exam" ? "timed exam" : "study session", " in progress \u2014 question ", activeTest.currentIndex + 1, " of ", activeTest.questions.length, ", ", activeTest.mode === "exam" ? "time left" : "time elapsed", " ", remaining, "."), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: onResume, className: "py-2.5 rounded-lg text-sm font-semibold", style: { background: "var(--ink)", color: "var(--paper)" } }, "Resume test"), /* @__PURE__ */ React.createElement("button", { onClick: onDiscard, className: "py-2.5 rounded-lg text-sm font-medium", style: { border: "1px solid var(--rule)", color: "var(--wrong)" } }, "Discard & start new"))));
+}
+function detectQuestionNumbers(pages, skipPages) {
+  const found = /* @__PURE__ */ new Map();
+  pages.forEach((p) => {
+    if (skipPages && skipPages.has(p.pageNumber)) return;
+    String(p.text || "").split("\n").forEach((line) => {
+      const m = line.match(/^\s*(\d{1,3})\s*(?:[.)]\s+(?=\S)|[.)](?=[A-Za-z(]))/);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (n >= 1 && n <= 400 && !found.has(n)) found.set(n, p.pageNumber);
+      }
+    });
+  });
+  const nums = [...found.keys()].sort((a, b) => a - b);
+  if (nums.length < 5) return /* @__PURE__ */ new Map();
+  const maxN = nums[nums.length - 1];
+  if (nums.length < maxN * 0.5) return /* @__PURE__ */ new Map();
+  return found;
+}
+function chunkArray(arr, n) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+  return out;
+}
+async function recoverQuestions({ pages, results, call, concurrency, update, checkCancel, slow, skipPages }) {
+  const detected = detectQuestionNumbers(pages, skipPages);
+  if (detected.size === 0) return { missing: [], recovered: 0 };
+  const complete = (q) => (q.options || []).length >= 2;
+  const have = /* @__PURE__ */ new Set();
+  results.forEach((r) => r.questions.forEach((q) => {
+    const n = parseQNumber(q.number);
+    if (n && complete(q)) have.add(n);
+  }));
+  results.forEach((r) => {
+    r.questions = r.questions.filter((q) => {
+      const n = parseQNumber(q.number);
+      return !(n && detected.has(n) && !complete(q));
+    });
+  });
+  let targets = [...detected.keys()].filter((n) => !have.has(n)).sort((a, b) => a - b).slice(0, 300);
+  const startCount = targets.length;
+  for (let round = 0; round < 2 && targets.length > 0; round++) {
+    checkCancel();
+    const byPage = /* @__PURE__ */ new Map();
+    targets.forEach((n) => {
+      const p = detected.get(n);
+      if (!byPage.has(p)) byPage.set(p, []);
+      byPage.get(p).push(n);
+    });
+    const jobs = [...byPage.entries()].flatMap(([page, nums]) => chunkArray(nums, 12).map((c) => ({ page, nums: c })));
+    update({ stage: `Re-reading ${targets.length} question${targets.length === 1 ? "" : "s"} that were missed\u2026` });
+    const settled = await runPool(jobs, concurrency, async (job) => {
+      checkCancel();
+      const group = pages.filter((p) => (p.pageNumber === job.page || p.pageNumber === job.page + 1) && !(skipPages && skipPages.has(p.pageNumber)));
+      return withRetry(async () => {
+        checkCancel();
+        const raw = await call(group, job.nums);
+        const parsed = parseExtractedJSON(raw.text, { truncated: raw.truncated });
+        const sourcePages = group.map((p) => p.pageNumber);
+        parsed.questions = parsed.questions.filter((q) => job.nums.includes(parseQNumber(q.number))).map((q) => ({ ...q, sourcePages }));
+        return parsed;
+      }, { retries: 2, baseDelayMs: slow ? 3e3 : 1500 });
+    });
+    settled.forEach((s) => {
+      if (s.ok && s.value.questions.length) results.push(s.value);
+    });
+    results.forEach((r) => r.questions.forEach((q) => {
+      const n = parseQNumber(q.number);
+      if (n && complete(q)) have.add(n);
+    }));
+    targets = targets.filter((n) => !have.has(n));
+  }
+  return { missing: targets, recovered: startCount - targets.length };
+}
+async function runExtraction(file, ctx) {
+  const { settings, update, isCancelled } = ctx;
+  const provider = settings.provider, apiKey = settings.apiKey, model = settings.model;
+  const slow = !!settings.slowMode;
+  const checkCancel = () => {
+    if (isCancelled()) {
+      const e = new Error("Cancelled");
+      e.cancelled = true;
+      throw e;
+    }
+  };
+  update({ stage: "Checking your API key and model\u2026", done: 0, total: 0 });
+  await checkApiAccess({ provider, apiKey, model, vision: false });
+  checkCancel();
+  const readMode = settings.readMode || (settings.sendPageImages ? "images" : "auto");
+  let imageMode = readMode === "images" ? "all" : readMode === "text" ? "none" : "auto";
+  update({ stage: "Reading PDF pages\u2026" });
+  let loaded = await loadPdfPagesText(file, (i, total) => update({ stage: `Reading page ${i} of ${total}\u2026` }), 200, imageMode);
+  const totalChars = loaded.pages.reduce((n, p) => n + (p.text || "").replace(/\s/g, "").length, 0);
+  if (imageMode !== "all" && totalChars < loaded.pages.length * 40) {
+    imageMode = "all";
+    update({ stage: "Looks like a scanned PDF \u2014 reading the page images instead\u2026" });
+    loaded = await loadPdfPagesText(file, (i, total) => update({ stage: `Scanning page ${i} of ${total}\u2026` }), 200, "all");
+  }
+  const { pdf, pages } = loaded;
+  checkCancel();
+  const picturePages = pages.filter((p) => p.image).length;
+  const sendImages = picturePages > 0;
+  if (sendImages) {
+    update({ stage: "Checking the model can read page images\u2026" });
+    await checkApiAccess({ provider, apiKey, model, vision: true });
+    checkCancel();
+    if (imageMode === "auto") update({ stage: `${picturePages} page${picturePages > 1 ? "s" : ""} with maths found \u2014 reading ${picturePages > 1 ? "them" : "it"} as pictures too\u2026` });
+  }
+  const keyFromText = collectAnswerKey(pages, []);
+  const keyPageNums = new Set(pages.filter((p) => looksLikeExplicitKeyPage(p.text) && isMostlyKey(p.text)).map((p) => p.pageNumber));
+  const skipPages = Object.keys(keyFromText).length >= 3 ? keyPageNums : /* @__PURE__ */ new Set();
+  const questionPages = pages.filter((p) => !skipPages.has(p.pageNumber));
+  if (questionPages.length === 0) throw new Error("This PDF looks like only an answer key \u2014 there are no questions to read.");
+  const wantedGroup = Math.max(1, Number(settings.pagesPerRequest) || 2);
+  const groupSize = sendImages ? 1 : wantedGroup;
+  const groups = smartChunk(questionPages, groupSize);
+  const call = (group, focus) => callProvider(provider, { apiKey, model, pages: group, focus });
+  let fatal = null;
+  const skipped = [];
+  const settled = await runPool(groups, slow ? 1 : 3, async (group) => {
+    checkCancel();
+    if (fatal) throw fatal;
+    try {
+      return await withRetry(async () => {
+        checkCancel();
+        const raw = await call(group);
+        const parsed = parseExtractedJSON(raw.text, { truncated: raw.truncated });
+        const sourcePages = group.map((p) => p.pageNumber);
+        parsed.questions = parsed.questions.map((q) => ({ ...q, sourcePages }));
+        parsed.hasKeyPage = group.some((p) => looksLikeExplicitKeyPage(p.text) && isMostlyKey(p.text));
+        return parsed;
+      }, { retries: 3, baseDelayMs: slow ? 3e3 : 1500 });
+    } catch (e) {
+      if (e.fatal && !fatal) fatal = e;
+      throw e;
+    }
+  }, (done, total) => update({ stage: total > 1 ? `Reading questions (${done} of ${total} parts done)\u2026` : "Reading questions\u2026", done, total }));
+  if (fatal) throw new Error(fatal.friendly || fatal.message);
+  checkCancel();
+  const results = [];
+  settled.forEach((s, g) => {
+    if (s.ok) {
+      results.push(s.value);
+    } else {
+      console.error(`Pages ${groups[g][0].pageNumber}-${groups[g][groups[g].length - 1].pageNumber} failed:`, s.error);
+      const range = groups[g].length > 1 ? `pages ${groups[g][0].pageNumber}\u2013${groups[g][groups[g].length - 1].pageNumber}` : `page ${groups[g][0].pageNumber}`;
+      skipped.push({ range, message: s.error && (s.error.friendly || s.error.message) || "unknown problem" });
+    }
+  });
+  if (results.length === 0) throw new Error(`Couldn't read any pages successfully. First problem: ${skipped[0] && skipped[0].message || "unknown"}`);
+  update({ stage: "Checking nothing was missed\u2026", done: 0, total: 0 });
+  let rec = { missing: [], recovered: 0 };
+  try {
+    rec = await recoverQuestions({ pages, results, call, concurrency: slow ? 1 : 3, update, checkCancel, slow, skipPages });
+  } catch (e) {
+    if (e.cancelled) throw e;
+    console.error("Re-read pass failed", e);
+    rec.error = e.friendly || e.message;
+  }
+  checkCancel();
+  update({ stage: "Sorting questions by subject and year\u2026" });
+  const bank = mergeBanks(results);
+  update({ stage: "Checking answers against the answer key\u2026" });
+  const keyResult = applyAnswerKey(bank.questions, collectAnswerKey(pages, results));
+  bank.questions = keyResult.questions;
+  const MAX_DIAGRAM_PAGES = 20;
+  const diagramPages = /* @__PURE__ */ new Set();
+  for (const q of bank.questions) {
+    if (diagramPages.size >= MAX_DIAGRAM_PAGES) break;
+    if (q.hasDiagram && q.sourcePages) {
+      for (const pn of q.sourcePages) {
+        if (diagramPages.size >= MAX_DIAGRAM_PAGES) break;
+        const pageInfo = pages.find((p) => p.pageNumber === pn);
+        if (pageInfo && !looksLikeAnswerKeyPage(pageInfo.text)) diagramPages.add(pn);
+      }
+    }
+  }
+  const pageThumbs = {};
+  for (const p of pages.filter((pg) => pg.image).slice(0, 60)) {
+    pageThumbs[p.pageNumber] = await shrinkImage(p.image, 1e3, 0.7);
+    p.image = null;
+  }
+  if (diagramPages.size > 0) {
+    update({ stage: `Capturing ${diagramPages.size} diagram${diagramPages.size > 1 ? "s" : ""}\u2026` });
+    const pageList = [...diagramPages].filter((pn) => !pageThumbs[pn]);
+    await runPool(pageList, 3, async (pn) => {
+      try {
+        pageThumbs[pn] = await renderPageThumb(pdf, pn);
+      } catch (e) {
+        console.error(`Couldn't render page ${pn}`, e);
+      }
+    });
+  }
+  bank.pageThumbs = pageThumbs;
+  bank.missing = rec.missing || [];
+  bank.savedId = uid();
+  return {
+    bank,
+    summary: {
+      count: bank.questions.length,
+      flagged: bank.questions.filter((q) => (q.check || []).length).length,
+      keyEntries: keyResult.entries,
+      keyMatched: keyResult.matched,
+      keyDiffers: keyResult.differs,
+      keySkipped: keyResult.skipped,
+      skipped,
+      groups: groups.length,
+      missing: rec.missing || [],
+      recovered: rec.recovered || 0,
+      recoveryError: rec.error || ""
+    }
+  };
+}
+function summaryLines(s) {
+  const lines = [];
+  lines.push(`${s.count} question${s.count === 1 ? "" : "s"} read${s.recovered ? ` (${s.recovered} recovered on a second look)` : ""}.`);
+  if (s.keyEntries) lines.push(s.keySkipped ? `Answer key not applied: ${s.keySkipped}.` : `Answers taken from the PDF's own key for ${s.keyMatched}.`);
+  if (s.missing && s.missing.length) lines.push(`Couldn't read: Q${s.missing.slice(0, 12).join(", Q")}${s.missing.length > 12 ? " \u2026" : ""}. Add them under Review & fix, or re-upload.`);
+  if (s.skipped && s.skipped.length) lines.push(`${s.skipped.length} of ${s.groups} part${s.groups === 1 ? "" : "s"} failed: ${s.skipped[0].message}`);
+  if (s.recoveryError) lines.push(`The second look couldn't finish: ${s.recoveryError}`);
+  if (s.flagged) lines.push(`${s.flagged} question${s.flagged === 1 ? "" : "s"} may have been misread \u2014 see Review & fix.`);
+  return lines;
+}
+async function requestWakeLock() {
+  try {
+    if ("wakeLock" in navigator) return await navigator.wakeLock.request("screen");
+  } catch (e) {
+  }
+  return null;
+}
+function JobBanner({ job, onCancel, onOpen, onDismiss }) {
+  const running = job.status === "running";
+  const done = job.status === "done";
+  const tone = done ? { bg: "var(--correct-soft)", fg: "var(--correct)" } : running ? { bg: "var(--gold-soft)", fg: "var(--ink)" } : { bg: "var(--wrong-soft)", fg: "var(--wrong)" };
+  const pct = job.total > 0 ? Math.min(100, Math.round(job.done / job.total * 100)) : null;
+  return /* @__PURE__ */ React.createElement("div", { className: "max-w-3xl mx-auto px-5 pt-4", role: "status", "aria-live": "polite" }, /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl px-4 py-3.5 text-sm", style: { background: tone.bg, border: `1px solid ${tone.fg}` } }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start gap-3" }, running ? /* @__PURE__ */ React.createElement("span", { className: "mt-0.5 w-4 h-4 rounded-full animate-spin shrink-0", style: { border: "2.5px solid var(--rule)", borderTopColor: "var(--gold)" } }) : /* @__PURE__ */ React.createElement(Icon, { name: done ? "check-circle-2" : "alert-triangle", size: 16, className: "mt-0.5 shrink-0", style: { color: tone.fg } }), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, running && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "font-semibold truncate" }, "Reading \u201C", job.fileName, "\u201D"), /* @__PURE__ */ React.createElement("div", { className: "text-xs mt-0.5", style: { color: "var(--ink-soft)" } }, job.stage || "Working\u2026", " You can keep using the app."), pct !== null && /* @__PURE__ */ React.createElement("div", { className: "h-1.5 rounded-full mt-2 overflow-hidden", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement("div", { className: "h-full rounded-full", style: { width: `${pct}%`, background: "var(--gold)" } }))), done && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "font-semibold" }, "\u201C", job.title, "\u201D is ready"), /* @__PURE__ */ React.createElement("ul", { className: "text-xs mt-1 space-y-0.5", style: { color: "var(--ink)" } }, summaryLines(job.summary).map((l, i) => /* @__PURE__ */ React.createElement("li", { key: i }, l)))), job.status === "error" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("div", { className: "font-semibold" }, "Couldn't read \u201C", job.fileName, "\u201D"), /* @__PURE__ */ React.createElement("div", { className: "text-xs mt-1 whitespace-pre-wrap" }, job.message))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 shrink-0" }, running && /* @__PURE__ */ React.createElement("button", { onClick: onCancel, className: "text-xs font-semibold px-3 py-1.5 rounded-lg", style: { border: "1px solid var(--rule)", background: "var(--paper-raised)" } }, "Cancel"), done && !job.openedAlready && /* @__PURE__ */ React.createElement("button", { onClick: onOpen, className: "text-xs font-semibold px-3 py-1.5 rounded-lg", style: { background: "var(--ink)", color: "var(--paper)" } }, "Open"), !running && /* @__PURE__ */ React.createElement("button", { onClick: onDismiss, "aria-label": "Dismiss", className: "w-7 h-7 rounded-full flex items-center justify-center hover:opacity-70", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 13 }))))));
 }
 function InstallTip() {
   const KEY = "omnicbt_install_tip_dismissed";
@@ -1751,135 +2158,25 @@ function InstallTip() {
   };
   return /* @__PURE__ */ React.createElement("div", { className: "mb-5 px-4 py-3 rounded-xl flex items-start gap-3 text-[13px] leading-snug", style: { background: "var(--gold-soft)", color: "var(--ink)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "share", size: 16, className: "mt-0.5 shrink-0", style: { color: "var(--gold)" } }), /* @__PURE__ */ React.createElement("span", { className: "flex-1" }, "Add OmniCBT to your Home Screen: tap the ", /* @__PURE__ */ React.createElement("strong", null, "Share"), " button in Safari, then ", /* @__PURE__ */ React.createElement("strong", null, "Add to Home Screen"), "."), /* @__PURE__ */ React.createElement("button", { onClick: dismiss, "aria-label": "Dismiss tip", className: "shrink-0 w-6 h-6 rounded-full flex items-center justify-center hover:opacity-70" }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 13 })));
 }
-function UploadScreen({ state, setState, push }) {
+function UploadScreen({ state, setState, push, job, onStartJob, onCancelJob }) {
   const [dragOver, setDragOver] = useState(false);
-  const [processing, setProcessing] = useState(false);
-  const [stage, setStage] = useState("");
+  const processing = !!job && job.status === "running";
+  const stage = job ? job.stage : "";
   const [error, setError] = useState("");
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const inputRef = useRef(null);
-  const startExtraction = async (file) => {
-    var _a;
-    if (!state.apiKey) {
-      setError("Add your API key first (top right) \u2014 it's needed to read the PDF.");
-      return;
-    }
-    setError("");
-    setProcessing(true);
-    try {
-      const readMode = state.readMode || (state.sendPageImages ? "images" : "auto");
-      let imageMode = readMode === "images" ? "all" : readMode === "text" ? "none" : "auto";
-      setStage("Reading PDF pages...");
-      let loaded = await loadPdfPagesText(file, (i, total) => setStage(`Reading page ${i} of ${total}...`), 200, imageMode);
-      const totalChars = loaded.pages.reduce((n, p) => n + (p.text || "").replace(/\s/g, "").length, 0);
-      if (imageMode !== "all" && totalChars < loaded.pages.length * 40) {
-        imageMode = "all";
-        setStage("Looks like a scanned PDF \u2014 reading the page images instead...");
-        loaded = await loadPdfPagesText(file, (i, total) => setStage(`Scanning page ${i} of ${total}...`), 200, "all");
-      }
-      const { pdf, pages } = loaded;
-      const picturePages = pages.filter((p) => p.image).length;
-      const sendImages = picturePages > 0;
-      if (sendImages && imageMode === "auto") setStage(`${picturePages} page${picturePages > 1 ? "s" : ""} with maths found \u2014 reading ${picturePages > 1 ? "them" : "it"} as pictures too...`);
-      const wantedGroup = Math.max(1, Number(state.pagesPerRequest) || 2);
-      const groupSize = sendImages ? Math.min(2, wantedGroup) : wantedGroup;
-      const groups = smartChunk(pages, groupSize);
-      const skipped = [];
-      const CONCURRENCY = state.slowMode ? 1 : 3;
-      const settled = await runPool(groups, CONCURRENCY, async (group) => {
-        return withRetry(async () => {
-          const raw = state.provider === "openai" ? await callOpenAI({ apiKey: state.apiKey, model: state.model, pages: group, sendImages }) : state.provider === "anthropic" ? await callAnthropic({ apiKey: state.apiKey, model: state.model, pages: group, sendImages }) : await callGemini({ apiKey: state.apiKey, model: state.model, pages: group, sendImages });
-          const parsed = parseExtractedJSON(raw);
-          const sourcePages = group.map((p) => p.pageNumber);
-          parsed.questions = parsed.questions.map((q) => ({ ...q, sourcePages }));
-          parsed.hasKeyPage = group.some((p) => looksLikeExplicitKeyPage(p.text) && isMostlyKey(p.text));
-          return parsed;
-        }, { retries: 3, baseDelayMs: state.slowMode ? 3e3 : 1500 });
-      }, (done, total) => {
-        setStage(total > 1 ? `Reading questions (${done} of ${total} parts done)...` : "Reading questions...");
-      });
-      const results = [];
-      settled.forEach((s, g) => {
-        var _a2;
-        if (s.ok) {
-          results.push(s.value);
-        } else {
-          console.error(`Pages ${groups[g][0].pageNumber}-${groups[g][groups[g].length - 1].pageNumber} failed:`, s.error);
-          const pageRange = groups[g].length > 1 ? `pages ${groups[g][0].pageNumber}\u2013${groups[g][groups[g].length - 1].pageNumber}` : `page ${groups[g][0].pageNumber}`;
-          skipped.push({ range: pageRange, message: ((_a2 = s.error) == null ? void 0 : _a2.message) || "unknown problem" });
-        }
-      });
-      if (results.length === 0) {
-        throw new Error(`Couldn't read any pages successfully. First problem: ${((_a = skipped[0]) == null ? void 0 : _a.message) || "unknown"}`);
-      }
-      setStage("Sorting questions by subject and year...");
-      const bank = mergeBanks(results);
-      setStage("Checking answers against the answer key...");
-      const keyResult = applyAnswerKey(bank.questions, collectAnswerKey(pages, results));
-      bank.questions = keyResult.questions;
-      const MAX_DIAGRAM_PAGES = 20;
-      const diagramPages = /* @__PURE__ */ new Set();
-      for (const q of bank.questions) {
-        if (diagramPages.size >= MAX_DIAGRAM_PAGES) break;
-        if (q.hasDiagram && q.sourcePages) {
-          for (const pn of q.sourcePages) {
-            if (diagramPages.size >= MAX_DIAGRAM_PAGES) break;
-            const pageInfo = pages.find((p) => p.pageNumber === pn);
-            if (pageInfo && !looksLikeAnswerKeyPage(pageInfo.text)) diagramPages.add(pn);
-          }
-        }
-      }
-      const pageThumbs = {};
-      for (const p of pages.filter((pg) => pg.image).slice(0, 60)) {
-        pageThumbs[p.pageNumber] = await shrinkImage(p.image, 1e3, 0.7);
-        p.image = null;
-      }
-      if (diagramPages.size > 0) {
-        setStage(`Capturing ${diagramPages.size} diagram${diagramPages.size > 1 ? "s" : ""}...`);
-        const pageList = [...diagramPages].filter((pn) => !pageThumbs[pn]);
-        await runPool(pageList, 3, async (pn) => {
-          try {
-            pageThumbs[pn] = await renderPageThumb(pdf, pn);
-          } catch (e) {
-            console.error(`Couldn't render page ${pn}`, e);
-          }
-        });
-      }
-      bank.pageThumbs = pageThumbs;
-      const savedId = uid();
-      bank.savedId = savedId;
-      setState((s) => ({ ...s, bank, savedBanks: saveBankToHistory(s.savedBanks, bank, file.name, savedId) }));
-      if (skipped.length > 0) {
-        const failRate = skipped.length / groups.length;
-        const uniqueMessages = [...new Set(skipped.map((s2) => s2.message))];
-        if (failRate > 0.3) {
-          const detail = uniqueMessages.slice(0, 3).map((m, i) => `${i + 1}. ${m}`).join("\n");
-          setError(`${skipped.length} of ${groups.length} parts failed (${bank.questions.length} question${bank.questions.length === 1 ? "" : "s"} recovered from the rest). This is a systemic problem, not a few bad pages \u2014 the real error(s) seen:
-
-${detail}`);
-        } else {
-          push(`Found ${bank.questions.length} questions \u2014 ${skipped.length} of ${groups.length} parts failed: ${uniqueMessages[0]}`, { tone: "save", duration: 7e3 });
-        }
-      } else {
-        const flagged = bank.questions.filter((q) => (q.check || []).length).length;
-        const keyNote = keyResult.entries ? keyResult.skipped ? ` \xB7 answer key not applied (${keyResult.skipped})` : ` \xB7 answer key applied to ${keyResult.matched}` : "";
-        push(`Found ${bank.questions.length} questions${keyNote}${flagged ? ` \xB7 ${flagged} to double-check` : ""}`, { tone: "save", duration: flagged ? 7e3 : void 0 });
-      }
-    } catch (e) {
-      console.error(e);
-      setError(e.message || "Extraction failed. Check your API key and try again.");
-    } finally {
-      setProcessing(false);
-      setStage("");
-    }
-  };
   const onFile = (file) => {
     if (!file) return;
     if (file.type !== "application/pdf" && !file.name.toLowerCase().endsWith(".pdf")) {
       setError("Please upload a .pdf file.");
       return;
     }
-    startExtraction(file);
+    if (!state.apiKey) {
+      setError("Add your API key first (top right) \u2014 it's needed to read the PDF.");
+      return;
+    }
+    setError("");
+    onStartJob(file);
   };
   const useSample = () => {
     setState((s) => ({ ...s, bank: SAMPLE_BANK }));
@@ -1918,7 +2215,7 @@ ${detail}`);
     },
     /* @__PURE__ */ React.createElement(Icon, { name: "file-text", size: 12 }),
     " PDF in \xB7 Exam out"
-  ), /* @__PURE__ */ React.createElement("h1", { className: "serif text-[36px] sm:text-[42px] leading-[1.08] font-bold tracking-tight mb-4" }, "Your past-question PDFs,", /* @__PURE__ */ React.createElement("br", null), "rebuilt as a real CBT."), /* @__PURE__ */ React.createElement("p", { className: "text-[15px] leading-relaxed mb-8", style: { color: "var(--ink-soft)" } }, "Drop in a past paper and ", APP_NAME, " lifts out every question, option, answer key and worked explanation \u2014 then hands you a timed exam hall with a navigation palette, review flags and a marked script at the end. Everything is written to this browser as you go, so a refresh never costs you a session."), !processing && /* @__PURE__ */ React.createElement(InstallTip, null), !processing ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(
+  ), /* @__PURE__ */ React.createElement("h1", { className: "serif text-[36px] sm:text-[42px] leading-[1.08] font-bold tracking-tight mb-4" }, "Your past-question PDFs,", /* @__PURE__ */ React.createElement("br", null), "rebuilt as a real CBT."), /* @__PURE__ */ React.createElement("p", { className: "text-[15px] leading-relaxed mb-8", style: { color: "var(--ink-soft)" } }, "Drop in a past paper and ", APP_NAME, " lifts out every question, option, answer key and worked explanation \u2014 then hands you a timed exam hall with a navigation palette, review flags and a marked script at the end. Everything is written to this browser as you go, so a refresh never costs you a session."), !processing ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(
     "div",
     {
       onDragOver: (e) => {
@@ -1953,7 +2250,7 @@ ${detail}`);
   } }), /* @__PURE__ */ React.createElement("button", { onClick: () => {
     var _a;
     return (_a = importInputRef.current) == null ? void 0 : _a.click();
-  }, className: "mt-5 ml-2 px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition hover:opacity-85", style: { border: "1px solid var(--rule)", background: "var(--paper-raised)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "folder-input", size: 15 }), " Import question bank"), state.savedBanks && state.savedBanks.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "mt-8" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-3 flex items-center gap-1.5", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "history", size: 12 }), " Papers you've already read \u2014 no need to upload again"), /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, state.savedBanks.map((entry) => /* @__PURE__ */ React.createElement("div", { key: entry.id, className: "card rounded-xl p-3.5 flex items-center gap-3" }, /* @__PURE__ */ React.createElement("div", { className: "w-9 h-9 rounded-lg flex items-center justify-center shrink-0", style: { background: "var(--gold-soft)", color: "var(--gold)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "file-check-2", size: 15 })), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-[13.5px] truncate" }, entry.bank.title || entry.sourceName), /* @__PURE__ */ React.createElement("div", { className: "text-[11.5px] mt-0.5", style: { color: "var(--ink-soft)" } }, entry.bank.questions.length, " questions \xB7 ", entry.bank.availableSubjects.length, " subjects \xB7 ", timeAgo(entry.savedAt))), confirmDeleteId === entry.id ? /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 shrink-0" }, /* @__PURE__ */ React.createElement("button", { onClick: () => deleteSavedBank(entry.id), className: "text-xs font-semibold px-2.5 py-1.5 rounded-lg", style: { background: "var(--wrong)", color: "#fff" } }, "Delete"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmDeleteId(null), className: "text-xs px-2.5 py-1.5 rounded-lg", style: { border: "1px solid var(--rule)" } }, "Cancel")) : /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 shrink-0" }, /* @__PURE__ */ React.createElement("button", { onClick: () => exportBank(entry.bank, entry.sourceName), "aria-label": "Export as file", title: "Export as file", className: "w-7 h-7 rounded-lg flex items-center justify-center hover:opacity-70", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "download", size: 14 })), /* @__PURE__ */ React.createElement("button", { onClick: () => useSavedBank(entry), className: "text-xs font-semibold px-3 py-1.5 rounded-lg", style: { background: "var(--ink)", color: "var(--paper)" } }, "Use"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmDeleteId(entry.id), "aria-label": "Delete", className: "w-7 h-7 rounded-lg flex items-center justify-center hover:opacity-70", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "trash-2", size: 14 })))))))) : /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl p-14 text-center card" }, /* @__PURE__ */ React.createElement("div", { className: "mx-auto w-14 h-14 relative mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "absolute inset-0 rounded-full animate-spin", style: { border: "3px solid var(--rule)", borderTopColor: "var(--gold)" } }), /* @__PURE__ */ React.createElement(Icon, { name: "file-scan", size: 22, className: "absolute inset-0 m-auto" })), /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-[15px]" }, stage), /* @__PURE__ */ React.createElement("div", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, "This can take a minute for longer documents")), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 mt-9" }, /* @__PURE__ */ React.createElement("div", { className: "serif font-bold text-[16px] mb-4" }, "What comes out the other side"), /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, [
+  }, className: "mt-5 ml-2 px-4 py-2.5 rounded-xl text-sm font-semibold inline-flex items-center gap-2 transition hover:opacity-85", style: { border: "1px solid var(--rule)", background: "var(--paper-raised)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "folder-input", size: 15 }), " Import question bank"), state.savedBanks && state.savedBanks.length > 0 && /* @__PURE__ */ React.createElement("div", { className: "mt-8" }, /* @__PURE__ */ React.createElement("div", { className: "text-xs font-semibold uppercase tracking-wide mb-3 flex items-center gap-1.5", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "history", size: 12 }), " Papers you've already read \u2014 no need to upload again"), /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, state.savedBanks.map((entry) => /* @__PURE__ */ React.createElement("div", { key: entry.id, className: "card rounded-xl p-3.5 flex items-center gap-3" }, /* @__PURE__ */ React.createElement("div", { className: "w-9 h-9 rounded-lg flex items-center justify-center shrink-0", style: { background: "var(--gold-soft)", color: "var(--gold)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "file-check-2", size: 15 })), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-[13.5px] truncate" }, entry.bank.title || entry.sourceName), /* @__PURE__ */ React.createElement("div", { className: "text-[11.5px] mt-0.5", style: { color: "var(--ink-soft)" } }, entry.bank.questions.length, " questions \xB7 ", entry.bank.availableSubjects.length, " subjects \xB7 ", timeAgo(entry.savedAt))), confirmDeleteId === entry.id ? /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 shrink-0" }, /* @__PURE__ */ React.createElement("button", { onClick: () => deleteSavedBank(entry.id), className: "text-xs font-semibold px-2.5 py-1.5 rounded-lg", style: { background: "var(--wrong)", color: "#fff" } }, "Delete"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmDeleteId(null), className: "text-xs px-2.5 py-1.5 rounded-lg", style: { border: "1px solid var(--rule)" } }, "Cancel")) : /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-1.5 shrink-0" }, /* @__PURE__ */ React.createElement("button", { onClick: () => exportBank(entry.bank, entry.sourceName), "aria-label": "Export as file", title: "Export as file", className: "w-7 h-7 rounded-lg flex items-center justify-center hover:opacity-70", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "download", size: 14 })), /* @__PURE__ */ React.createElement("button", { onClick: () => useSavedBank(entry), className: "text-xs font-semibold px-3 py-1.5 rounded-lg", style: { background: "var(--ink)", color: "var(--paper)" } }, "Use"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmDeleteId(entry.id), "aria-label": "Delete", className: "w-7 h-7 rounded-lg flex items-center justify-center hover:opacity-70", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "trash-2", size: 14 })))))))) : /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl p-14 text-center card" }, /* @__PURE__ */ React.createElement("div", { className: "mx-auto w-14 h-14 relative mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "absolute inset-0 rounded-full animate-spin", style: { border: "3px solid var(--rule)", borderTopColor: "var(--gold)" } }), /* @__PURE__ */ React.createElement(Icon, { name: "file-scan", size: 22, className: "absolute inset-0 m-auto" })), /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-[15px]" }, stage || "Working\u2026"), job && job.total > 0 && /* @__PURE__ */ React.createElement("div", { className: "h-1.5 rounded-full mt-4 mx-auto max-w-xs overflow-hidden", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement("div", { className: "h-full rounded-full", style: { width: `${Math.min(100, Math.round(job.done / job.total * 100))}%`, background: "var(--gold)" } })), /* @__PURE__ */ React.createElement("div", { className: "text-xs mt-3", style: { color: "var(--ink-soft)" } }, "This can take a minute for longer documents. You can switch to the Library or Progress \u2014 it keeps going."), /* @__PURE__ */ React.createElement("button", { onClick: onCancelJob, className: "mt-5 text-xs font-semibold px-4 py-2 rounded-lg", style: { border: "1px solid var(--rule)" } }, "Cancel")), /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 mt-9" }, /* @__PURE__ */ React.createElement("div", { className: "serif font-bold text-[16px] mb-4" }, "What comes out the other side"), /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, [
     { icon: "timer", title: "Exam Mode", desc: "Countdown clock, palette navigation, answers sealed until you submit, full marked report after." },
     { icon: "book-open-check", title: "Study Mode", desc: "Count-up timer, instant right/wrong, and the worked explanation one tap below each option list." },
     { icon: "layers", title: "Filtered papers", desc: "Pick subjects, pick years, pick how many questions \u2014 the engine builds that paper on demand." }
@@ -2312,6 +2609,7 @@ function ExamScreen({ state, setState, push, onFinish }) {
         const t = s.activeTest;
         const now = Date.now();
         const delta = Math.max(0, (now - (t.lastTickAt || now)) / 1e3);
+        if (t.mode === "study" && t.paused) return { ...s, activeTest: { ...t, lastTickAt: now } };
         const cur = t.questions[t.currentIndex];
         const qTimes = cur ? { ...t.qTimes || {}, [cur.id]: ((t.qTimes || {})[cur.id] || 0) + Math.min(delta, 60) } : t.qTimes || {};
         if (t.mode === "exam") {
@@ -2342,7 +2640,7 @@ function ExamScreen({ state, setState, push, onFinish }) {
   };
   const keyRef = useRef(null);
   keyRef.current = (e) => {
-    if (confirmFinish || editing) return;
+    if (confirmFinish || editing || test.paused) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
     const tag = e.target && e.target.tagName || "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
@@ -2374,7 +2672,7 @@ function ExamScreen({ state, setState, push, onFinish }) {
   const answeredCount = Object.keys(test.answers).length;
   const timeLabel = test.mode === "exam" ? fmtTime(test.remainingSeconds) : fmtTime(test.elapsedSeconds || 0);
   const timeCritical = test.mode === "exam" && test.remainingSeconds <= 60;
-  return /* @__PURE__ */ React.createElement("div", { className: "max-w-6xl mx-auto px-4 py-6 fade-up" }, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl px-5 py-3.5 flex items-center justify-between flex-wrap gap-3 mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: test.mode === "exam" ? "var(--flag-soft)" : "var(--correct-soft)", color: test.mode === "exam" ? "var(--flag)" : "var(--correct)" } }, test.mode === "exam" ? "Exam mode" : "Study mode"), /* @__PURE__ */ React.createElement("span", { className: "text-sm font-medium", style: { color: "var(--ink-soft)" } }, "Question ", test.currentIndex + 1, " of ", test.questions.length), /* @__PURE__ */ React.createElement("span", { className: "hidden sm:inline text-xs", style: { color: "var(--ink-soft)" } }, "\xB7 ", answeredCount, " answered")), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("div", { role: "timer", "aria-label": "Time", className: "flex items-center gap-1.5 mono text-sm font-semibold px-3 py-1.5 rounded-lg", style: { color: timeCritical ? "var(--wrong)" : "var(--ink)", background: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: test.mode === "exam" ? "timer" : "clock", size: 14 }), timeLabel), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmFinish(true), className: "text-xs font-semibold px-3.5 py-1.5 rounded-full", style: { background: "var(--wrong)", color: "#fff" } }, "Finish"))), /* @__PURE__ */ React.createElement("div", { className: "grid lg:grid-cols-[1fr_260px] gap-5" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 sm:p-7" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-4 flex-wrap" }, /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: "var(--paper)", color: "var(--ink-soft)", border: "1px solid var(--rule)" } }, q.subject), q.year && q.year !== "Unknown" && /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: "var(--paper)", color: "var(--ink-soft)", border: "1px solid var(--rule)" } }, q.year), q.section && /* @__PURE__ */ React.createElement("span", { className: "text-[11px]", style: { color: "var(--ink-soft)" } }, q.section), test.mode === "study" && /* @__PURE__ */ React.createElement("button", { onClick: () => setEditing(true), className: "ml-auto text-[11px] font-medium flex items-center gap-1 px-2.5 py-1 rounded-full hover:opacity-80", style: { border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 11 }), " Fix this question")), test.mode === "study" && (q.check || []).length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl px-3.5 py-2.5 mb-4 text-[12.5px] leading-snug flex items-start gap-2", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 14, className: "mt-0.5 shrink-0" }), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("strong", null, "This question may have been misread."), " ", (q.check || []).join(" \xB7 "), ". Compare it with the original page, or fix it.")), q.passage && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl p-4 mb-5 text-[14.5px] leading-relaxed", style: { background: "var(--paper)", border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-semibold uppercase tracking-wide mb-1.5", style: { color: "var(--gold)" } }, "Reading passage"), /* @__PURE__ */ React.createElement(MathText, { text: q.passage })), /* @__PURE__ */ React.createElement(PageImageViewer, { question: q, bank: state.bank }), /* @__PURE__ */ React.createElement("div", { className: "serif text-[19px] leading-relaxed mb-6" }, /* @__PURE__ */ React.createElement(MathText, { text: q.questionText })), /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5", role: "radiogroup", "aria-label": "Answer options" }, q.options.map((opt) => {
+  return /* @__PURE__ */ React.createElement("div", { className: "max-w-6xl mx-auto px-4 py-6 fade-up" }, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl px-5 py-3.5 flex items-center justify-between flex-wrap gap-3 mb-5" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: test.mode === "exam" ? "var(--flag-soft)" : "var(--correct-soft)", color: test.mode === "exam" ? "var(--flag)" : "var(--correct)" } }, test.mode === "exam" ? "Exam mode" : "Study mode"), /* @__PURE__ */ React.createElement("span", { className: "text-sm font-medium", style: { color: "var(--ink-soft)" } }, "Question ", test.currentIndex + 1, " of ", test.questions.length), /* @__PURE__ */ React.createElement("span", { className: "hidden sm:inline text-xs", style: { color: "var(--ink-soft)" } }, "\xB7 ", answeredCount, " answered")), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("div", { role: "timer", "aria-label": test.paused ? "Time (paused)" : "Time", className: "flex items-center gap-1.5 mono text-sm font-semibold px-3 py-1.5 rounded-lg", style: { color: timeCritical ? "var(--wrong)" : "var(--ink)", background: "var(--paper)", opacity: test.paused ? 0.55 : 1 } }, /* @__PURE__ */ React.createElement(Icon, { name: test.mode === "exam" ? "timer" : "clock", size: 14 }), timeLabel), test.mode === "study" && !test.paused && /* @__PURE__ */ React.createElement("button", { onClick: () => updateTest({ paused: true }), className: "text-xs font-semibold px-3.5 py-1.5 rounded-full flex items-center gap-1.5", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pause", size: 12 }), " Pause"), /* @__PURE__ */ React.createElement("button", { onClick: () => setConfirmFinish(true), className: "text-xs font-semibold px-3.5 py-1.5 rounded-full", style: { background: "var(--wrong)", color: "#fff" } }, "Finish"))), test.paused ? /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-8 text-center max-w-lg mx-auto fade-up" }, /* @__PURE__ */ React.createElement("div", { className: "w-14 h-14 rounded-full mx-auto flex items-center justify-center mb-4", style: { background: "var(--gold-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pause", size: 24 })), /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold" }, "Session paused"), /* @__PURE__ */ React.createElement("p", { className: "text-sm mt-2 leading-relaxed", style: { color: "var(--ink-soft)" } }, "Your timer is stopped. Your place is saved \u2014 question ", test.currentIndex + 1, " of ", test.questions.length, ", ", answeredCount, " answered \u2014 even if you close the app."), /* @__PURE__ */ React.createElement("button", { onClick: () => updateTest({ paused: false, lastTickAt: Date.now() }), className: "mt-6 w-full py-3.5 rounded-xl text-sm font-semibold flex items-center justify-center gap-2", style: { background: "var(--ink)", color: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "play", size: 15 }), " Resume")) : /* @__PURE__ */ React.createElement("div", { className: "grid lg:grid-cols-[1fr_260px] gap-5" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "card rounded-2xl p-6 sm:p-7" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-4 flex-wrap" }, /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: "var(--paper)", color: "var(--ink-soft)", border: "1px solid var(--rule)" } }, q.subject), q.year && q.year !== "Unknown" && /* @__PURE__ */ React.createElement("span", { className: "text-[11px] font-semibold px-2.5 py-1 rounded-full", style: { background: "var(--paper)", color: "var(--ink-soft)", border: "1px solid var(--rule)" } }, q.year), q.section && /* @__PURE__ */ React.createElement("span", { className: "text-[11px]", style: { color: "var(--ink-soft)" } }, q.section), test.mode === "study" && /* @__PURE__ */ React.createElement("button", { onClick: () => setEditing(true), className: "ml-auto text-[11px] font-medium flex items-center gap-1 px-2.5 py-1 rounded-full hover:opacity-80", style: { border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 11 }), " Fix this question")), test.mode === "study" && (q.check || []).length > 0 && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl px-3.5 py-2.5 mb-4 text-[12.5px] leading-snug flex items-start gap-2", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "alert-triangle", size: 14, className: "mt-0.5 shrink-0" }), /* @__PURE__ */ React.createElement("span", null, /* @__PURE__ */ React.createElement("strong", null, "This question may have been misread."), " ", (q.check || []).join(" \xB7 "), ". Compare it with the original page, or fix it.")), q.passage && /* @__PURE__ */ React.createElement("div", { className: "rounded-xl p-4 mb-5 text-[14.5px] leading-relaxed", style: { background: "var(--paper)", border: "1px solid var(--rule)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("div", { className: "text-[10.5px] font-semibold uppercase tracking-wide mb-1.5", style: { color: "var(--gold)" } }, "Reading passage"), /* @__PURE__ */ React.createElement(MathText, { text: q.passage })), /* @__PURE__ */ React.createElement(PageImageViewer, { question: q, bank: state.bank }), /* @__PURE__ */ React.createElement("div", { className: "serif text-[19px] leading-relaxed mb-6" }, /* @__PURE__ */ React.createElement(MathText, { text: q.questionText })), /* @__PURE__ */ React.createElement("div", { className: "space-y-2.5", role: "radiogroup", "aria-label": "Answer options" }, q.options.map((opt) => {
     const isSelected = selected === opt.label;
     const isCorrectAns = opt.label === q.correctOption;
     let style = { border: "1px solid var(--rule)" };
@@ -2404,7 +2702,7 @@ function ExamScreen({ state, setState, push, onFinish }) {
       /* @__PURE__ */ React.createElement("span", { className: "text-[14.5px] leading-snug pt-0.5 flex-1" }, /* @__PURE__ */ React.createElement(MathText, { text: opt.text })),
       icon && /* @__PURE__ */ React.createElement(Icon, { name: icon, size: 17, className: "mt-0.5 shrink-0", style: { color: icon === "check-circle-2" ? "var(--correct)" : "var(--wrong)" } })
     );
-  })), test.mode === "study" && selected !== void 0 && /* @__PURE__ */ React.createElement("details", { className: "mt-5 rounded-xl overflow-hidden", style: { border: "1px solid var(--rule)" }, open: true }, /* @__PURE__ */ React.createElement("summary", { className: "px-4 py-3 text-sm font-semibold cursor-pointer flex items-center gap-2", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "lightbulb", size: 14 }), " Explanation", q.answerSource && /* @__PURE__ */ React.createElement("span", { className: "ml-auto text-[10.5px] font-medium", style: { color: "var(--ink-soft)" } }, q.answerSource === "key" ? "Answer from the PDF's key" : "Answer worked out by AI")), /* @__PURE__ */ React.createElement("div", { className: "px-4 py-3.5 text-[14px] leading-relaxed", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: q.explanation || "No explanation provided." })))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mt-4 gap-2" }, /* @__PURE__ */ React.createElement(
+  })), test.mode === "study" && selected !== void 0 && /* @__PURE__ */ React.createElement("details", { className: "mt-5 rounded-xl overflow-hidden", style: { border: "1px solid var(--rule)" }, open: true }, /* @__PURE__ */ React.createElement("summary", { className: "px-4 py-3 text-sm font-semibold cursor-pointer flex items-center gap-2", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "lightbulb", size: 14 }), " Explanation", q.answerSource && /* @__PURE__ */ React.createElement("span", { className: "ml-auto text-[10.5px] font-medium", style: { color: "var(--ink-soft)" } }, q.answerSource === "key" ? "Answer from the PDF's key" : "Answer worked out by AI")), /* @__PURE__ */ React.createElement("div", { className: "px-4 py-3.5 text-[14px] leading-relaxed", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: q.explanation || (q.answerSource === "key" ? "No worked solution for this one \u2014 the answer comes straight from the PDF's own answer key." : "No explanation provided.") })))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mt-4 gap-2" }, /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: () => goto(test.currentIndex - 1),
@@ -2557,6 +2855,62 @@ function ResultsScreen({ state, setState, result, push, onExit }) {
     }
   ), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col sm:flex-row gap-2.5 mt-6" }, missed.length > 0 && /* @__PURE__ */ React.createElement("button", { onClick: retryMissed, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { background: "var(--gold)", color: "#fff" } }, /* @__PURE__ */ React.createElement(Icon, { name: "target", size: 14 }), " Retry ", missed.length, " missed"), /* @__PURE__ */ React.createElement("button", { onClick: retake, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { background: "var(--ink)", color: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "repeat", size: 14 }), " Retake test"), /* @__PURE__ */ React.createElement("button", { onClick: newConfig, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "sliders-horizontal", size: 14 }), " Configure new test"), /* @__PURE__ */ React.createElement("button", { onClick: newUpload, className: "sm:flex-1 py-3 rounded-xl text-sm font-semibold flex items-center justify-center gap-2 whitespace-nowrap", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "upload", size: 14 }), " Upload another PDF")));
 }
+const isStandalone = () => window.navigator.standalone === true || window.matchMedia && window.matchMedia("(display-mode: standalone)").matches;
+function InstallBanner({ hide }) {
+  const KEY = "omnicbt_install_banner_until";
+  const [evt, setEvt] = useState(() => window.__installEvent || null);
+  const [installed, setInstalled] = useState(() => isStandalone());
+  const [until, setUntil] = useState(() => {
+    try {
+      return Number(localStorage.getItem(KEY) || 0);
+    } catch (e) {
+      return 0;
+    }
+  });
+  const [waited, setWaited] = useState(false);
+  const ua = navigator.userAgent;
+  const isIOS = /iphone|ipad|ipod/i.test(ua) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+  const isAndroid = /android/i.test(ua);
+  useEffect(() => {
+    const onReady = () => setEvt(window.__installEvent || null);
+    const onDone = () => {
+      setInstalled(true);
+      setEvt(null);
+    };
+    window.addEventListener("omnicbt-installable", onReady);
+    window.addEventListener("appinstalled", onDone);
+    const t = setTimeout(() => setWaited(true), 4e3);
+    return () => {
+      window.removeEventListener("omnicbt-installable", onReady);
+      window.removeEventListener("appinstalled", onDone);
+      clearTimeout(t);
+    };
+  }, []);
+  if (hide || installed || Date.now() < until) return null;
+  const showManualAndroid = isAndroid && !evt && waited;
+  if (!evt && !isIOS && !showManualAndroid) return null;
+  const dismiss = () => {
+    const t = Date.now() + 7 * 864e5;
+    try {
+      localStorage.setItem(KEY, String(t));
+    } catch (e) {
+    }
+    setUntil(t);
+  };
+  const install = async () => {
+    if (!evt) return;
+    try {
+      evt.prompt();
+      const choice = await evt.userChoice;
+      if (choice && choice.outcome === "accepted") setInstalled(true);
+    } catch (e) {
+    }
+    window.__installEvent = null;
+    setEvt(null);
+  };
+  const line = evt ? "Install the app \u2014 opens fast and works offline" : isIOS ? "Tap Share, then \u201CAdd to Home Screen\u201D" : "Open the browser menu (\u22EE) and tap \u201CInstall app\u201D";
+  return /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3 px-4 py-3", style: { background: "var(--ink)", color: "var(--paper)" }, role: "region", "aria-label": "Install the app" }, /* @__PURE__ */ React.createElement("img", { src: "icon-192.png", alt: "", width: "40", height: "40", className: "rounded-xl shrink-0", style: { width: 40, height: 40 } }), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("div", { className: "font-semibold text-[15px] leading-tight" }, "OmniCBT"), /* @__PURE__ */ React.createElement("div", { className: "text-[12px] leading-snug", style: { opacity: 0.75 } }, line)), evt && /* @__PURE__ */ React.createElement("button", { onClick: install, className: "px-4 py-2 rounded-full text-sm font-bold shrink-0", style: { background: "var(--paper)", color: "var(--ink)" } }, "Install"), /* @__PURE__ */ React.createElement("button", { onClick: dismiss, "aria-label": "Dismiss", className: "w-8 h-8 rounded-full flex items-center justify-center shrink-0", style: { opacity: 0.7 } }, /* @__PURE__ */ React.createElement(Icon, { name: "x", size: 16 })));
+}
 function App() {
   const [state, setState] = useState(() => {
     const loaded = loadState() || defaultState();
@@ -2571,6 +2925,10 @@ function App() {
   const [view, setView] = useState("home");
   const [preset, setPreset] = useState(null);
   const [presetNonce, setPresetNonce] = useState(0);
+  const [job, setJob] = useState(null);
+  const jobRef = useRef({ running: false, cancelled: false });
+  const viewRef = useRef(view);
+  viewRef.current = view;
   const [autosaveTick, setAutosaveTick] = useState(false);
   const { toasts, push } = useToasts();
   const initialized = useRef(false);
@@ -2676,6 +3034,62 @@ function App() {
       history: [historyEntry, ...s.history || []].slice(0, 50)
     } : s);
   }, []);
+  const startJob = async (file) => {
+    if (jobRef.current.running) return;
+    const st = stateRef.current;
+    jobRef.current = { running: true, cancelled: false };
+    const fileName = file.name;
+    setJob({ status: "running", fileName, stage: "Starting\u2026", done: 0, total: 0 });
+    try {
+      const { bank, summary } = await runExtraction(file, {
+        settings: { provider: st.provider, apiKey: st.apiKey, model: st.model, pagesPerRequest: st.pagesPerRequest, slowMode: st.slowMode, readMode: st.readMode, sendPageImages: st.sendPageImages },
+        update: (patch) => setJob((j) => j && j.status === "running" ? { ...j, ...patch } : j),
+        isCancelled: () => jobRef.current.cancelled
+      });
+      const cur = stateRef.current;
+      const openNow = !cur.bank && !cur.activeTest && viewRef.current === "home";
+      setState((s) => ({ ...s, savedBanks: saveBankToHistory(s.savedBanks, bank, fileName, bank.savedId), bank: openNow ? bank : s.bank }));
+      setJob({ status: "done", fileName, title: bank.title, savedId: bank.savedId, summary, openedAlready: openNow });
+      push(`\u201C${bank.title}\u201D is ready \u2014 ${summary.count} question${summary.count === 1 ? "" : "s"}`, { tone: "save", duration: 6e3 });
+    } catch (e) {
+      if (e.cancelled) {
+        setJob(null);
+        push("Cancelled");
+      } else {
+        console.error(e);
+        setJob({ status: "error", fileName, message: e.message || "Extraction failed. Check your API key and try again." });
+      }
+    } finally {
+      jobRef.current.running = false;
+    }
+  };
+  const cancelJob = () => {
+    jobRef.current.cancelled = true;
+  };
+  const jobRunning = !!job && job.status === "running";
+  useEffect(() => {
+    if (!jobRunning) return;
+    let lock = null;
+    const getLock = async () => {
+      lock = await requestWakeLock();
+    };
+    getLock();
+    const onVis = () => {
+      if (document.visibilityState === "visible") getLock();
+    };
+    const onUnload = (e) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("beforeunload", onUnload);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("beforeunload", onUnload);
+      if (lock) lock.release().catch(() => {
+      });
+    };
+  }, [jobRunning]);
   const studyPaper = (entry, presetArg) => {
     setState((s) => ({ ...s, bank: { ...entry.bank, savedId: entry.id } }));
     setPreset(presetArg || null);
@@ -2688,13 +3102,18 @@ function App() {
     if (id === "home") setPreset(null);
     setView(id);
   };
+  const openJob = () => {
+    const entry = (stateRef.current.savedBanks || []).find((e) => job && e.id === job.savedId);
+    if (entry) studyPaper(entry);
+    setJob(null);
+  };
   const addNew = () => {
     setState((s) => ({ ...s, bank: null }));
     setLastResult(null);
     setView("home");
   };
   const resume = () => {
-    setState((s) => s.activeTest ? { ...s, activeTest: { ...s.activeTest, lastTickAt: Date.now() } } : s);
+    setState((s) => s.activeTest ? { ...s, activeTest: { ...s.activeTest, lastTickAt: Date.now(), paused: false } } : s);
     setShowResume(false);
   };
   const discard = () => {
@@ -2716,11 +3135,11 @@ function App() {
   } else if (!showResume && state.bank) {
     screen = /* @__PURE__ */ React.createElement(ConfiguratorScreen, { key: `${state.bank.savedId || "x"}:${presetNonce}`, state, setState, push, preset });
   } else if (!showResume) {
-    screen = /* @__PURE__ */ React.createElement(UploadScreen, { state, setState, push });
+    screen = /* @__PURE__ */ React.createElement(UploadScreen, { state, setState, push, job, onStartJob: startJob, onCancelJob: cancelJob });
   } else {
     screen = /* @__PURE__ */ React.createElement("div", { className: "max-w-2xl mx-auto px-5 py-24" });
   }
-  return /* @__PURE__ */ React.createElement("div", { className: "min-h-screen" }, /* @__PURE__ */ React.createElement(Header, { state, setState, onOpenSettings: () => setShowSettings(true), autosaveTick, view: lastResult ? "home" : view, onNav: goNav }), screen, showSettings && /* @__PURE__ */ React.createElement(SettingsModal, { state, setState, onClose: () => setShowSettings(false), push }), showResume && state.activeTest && /* @__PURE__ */ React.createElement(ResumeModal, { activeTest: state.activeTest, onResume: resume, onDiscard: discard }), /* @__PURE__ */ React.createElement(ToastStack, { toasts }), /* @__PURE__ */ React.createElement("footer", { className: "max-w-6xl mx-auto px-5 py-10 text-center text-[11px]", style: { color: "var(--ink-soft)" } }, APP_NAME, " runs entirely in your browser \u2014 your PDF and API key never leave this device except to reach your chosen AI provider."));
+  return /* @__PURE__ */ React.createElement("div", { className: "min-h-screen" }, /* @__PURE__ */ React.createElement(InstallBanner, { hide: !!state.activeTest }), /* @__PURE__ */ React.createElement(Header, { state, setState, onOpenSettings: () => setShowSettings(true), autosaveTick, view: lastResult ? "home" : view, onNav: goNav }), job && !(job.status === "running" && screen.type === UploadScreen) && /* @__PURE__ */ React.createElement(JobBanner, { job, onCancel: cancelJob, onOpen: openJob, onDismiss: () => setJob(null) }), screen, showSettings && /* @__PURE__ */ React.createElement(SettingsModal, { state, setState, onClose: () => setShowSettings(false), push }), showResume && state.activeTest && /* @__PURE__ */ React.createElement(ResumeModal, { activeTest: state.activeTest, onResume: resume, onDiscard: discard }), /* @__PURE__ */ React.createElement(ToastStack, { toasts }), /* @__PURE__ */ React.createElement("footer", { className: "max-w-6xl mx-auto px-5 py-10 text-center text-[11px]", style: { color: "var(--ink-soft)" } }, APP_NAME, " runs entirely in your browser \u2014 your PDF and API key never leave this device except to reach your chosen AI provider."));
 }
 ReactDOM.createRoot(document.getElementById("root")).render(/* @__PURE__ */ React.createElement(App, null));
 
