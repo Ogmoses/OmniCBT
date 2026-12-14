@@ -863,6 +863,46 @@ async function checkApiAccess({ provider, apiKey, model, vision }) {
     }
   }
 }
+async function askText({ provider, apiKey, model, system, user, maxTokens = 900 }) {
+  if (provider === "openai") {
+    const send2 = (body) => apiFetch("https://api.openai.com/v1/chat/completions", { method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` }, body: JSON.stringify(body) });
+    const res2 = await postJSON(send2, (tokens, swap) => ({ model: model || "gpt-4o-mini", messages: [{ role: "system", content: system }, { role: "user", content: user }], [swap ? "max_completion_tokens" : "max_tokens"]: tokens }), maxTokens);
+    if (!res2.ok) await throwApiError(res2, "openai", model);
+    const d2 = await res2.json();
+    return d2 && d2.choices && d2.choices[0] && d2.choices[0].message && d2.choices[0].message.content || "";
+  }
+  if (provider === "anthropic") {
+    const send2 = (body) => apiFetch("https://api.anthropic.com/v1/messages", { method: "POST", headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-dangerous-direct-browser-access": "true" }, body: JSON.stringify(body) });
+    const res2 = await postJSON(send2, (tokens) => ({ model: model || "claude-sonnet-4-6", max_tokens: tokens, system, messages: [{ role: "user", content: user }] }), maxTokens);
+    if (!res2.ok) await throwApiError(res2, "anthropic", model);
+    const d2 = await res2.json();
+    return (d2 && d2.content ? d2.content : []).map((c) => c.text).filter(Boolean).join("");
+  }
+  const m = model || "gemini-3.6-flash";
+  const send = (body) => apiFetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey }, body: JSON.stringify(body) });
+  const res = await postJSON(send, (tokens) => ({ contents: [{ role: "user", parts: [{ text: system + "\n\n" + user }] }], generationConfig: { maxOutputTokens: tokens } }), maxTokens * 3);
+  if (!res.ok) await throwApiError(res, "gemini", m);
+  const d = await res.json();
+  const cand = d && d.candidates && d.candidates[0];
+  return cand && cand.content && cand.content.parts ? cand.content.parts.map((p) => p.text).filter(Boolean).join("") : "";
+}
+function explanationPrompt(q, mode) {
+  const system = "You are a patient, accurate tutor. Write a short worked solution (at most about 120 words) for the multiple-choice question below. Show the key steps and end by stating the correct option. Put ALL maths inside $...$ LaTeX (for example $\\frac{1}{2}$, $x^{2}$, $\\sqrt[3]{2}$). Plain text only: no headings, no markdown, short numbered steps at most. Never write notes to yourself. If the question depends on a diagram you cannot see, say so.";
+  const opts = (q.options || []).map((o) => `${o.label}. ${o.text}`).join("\n");
+  let user = (q.passage ? `Passage: ${q.passage}
+` : "") + `Question: ${q.questionText}
+Options:
+${opts}
+`;
+  if (mode === "key") {
+    user += `
+The official answer key says the correct option is ${q.correctOption}. Explain why ${q.correctOption} is correct. If, once worked out, ${q.correctOption} does NOT actually satisfy the question, say so plainly and show what you get instead \u2014 do not pretend it works.`;
+  } else if (q.correctOption) {
+    user += `
+The answer key says ${q.correctOption}. Work the question out yourself first; if you reach the same answer, explain it; if you reach a different one, say so plainly and show your working.`;
+  }
+  return { system, user };
+}
 async function withRetry(fn, { retries = 2, baseDelayMs = 1500 } = {}) {
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -1384,7 +1424,7 @@ function applyAnswerKey(questions, key) {
     result.matched++;
     if (q.correctOption === k || !q.correctOption) return { ...q, correctOption: k, answerSource: "key" };
     result.differs++;
-    return { ...q, correctOption: k, answerSource: "key", aiAnswer: q.correctOption, explanation: "" };
+    return { ...q, correctOption: k, answerSource: "key", aiAnswer: q.correctOption };
   });
   return result;
 }
@@ -1897,6 +1937,44 @@ function BankReviewModal({ bank, setState, onClose, push }) {
     }
   ));
 }
+function ExplanationBox({ q, state, onSaved, compact }) {
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState("");
+  const differs = !!q.aiAnswer && q.aiAnswer !== q.correctOption;
+  const generate = async (mode) => {
+    if (!state.apiKey) {
+      setErr("Add your API key (top right) to write explanations.");
+      return;
+    }
+    setBusy(mode);
+    setErr("");
+    try {
+      const { system, user } = explanationPrompt(q, mode);
+      const text = String(await askText({ provider: state.provider, apiKey: state.apiKey, model: state.model, system, user })).trim();
+      if (!text) throw new Error("The AI sent back nothing \u2014 try again.");
+      onSaved(mode === "key" ? { keyExplanation: text } : { explanation: text });
+    } catch (e) {
+      setErr(e.friendly || (e.network ? apiErrorInfo(e, state.provider).message : e.message) || "Couldn't write an explanation.");
+    } finally {
+      setBusy("");
+    }
+  };
+  const small = { color: "var(--ink-soft)" };
+  const btn = (mode, label) => /* @__PURE__ */ React.createElement(
+    "button",
+    {
+      key: mode,
+      onClick: () => generate(mode),
+      disabled: !!busy,
+      className: "text-xs font-semibold px-3.5 py-2 rounded-lg flex items-center gap-2 disabled:opacity-60",
+      style: { border: "1px solid var(--rule)", color: "var(--ink)" }
+    },
+    busy === mode ? /* @__PURE__ */ React.createElement("span", { className: "w-3 h-3 rounded-full animate-spin", style: { border: "2px solid var(--rule)", borderTopColor: "var(--gold)" } }) : /* @__PURE__ */ React.createElement(Icon, { name: "sparkles", size: 12 }),
+    busy === mode ? "Writing\u2026" : label
+  );
+  const tag = differs ? "Key \u2260 working" : q.answerSource === "key" ? "Answer from the PDF's key" : q.answerSource === "ai" ? "Answer worked out by AI" : "";
+  return /* @__PURE__ */ React.createElement("details", { className: compact ? "mt-2" : "mt-5 rounded-xl overflow-hidden", style: compact ? void 0 : { border: "1px solid var(--rule)" }, open: !compact }, /* @__PURE__ */ React.createElement("summary", { className: compact ? "text-xs font-medium cursor-pointer" : "px-4 py-3 text-sm font-semibold cursor-pointer flex items-center gap-2", style: compact ? { color: "var(--gold)" } : { background: "var(--paper)" } }, compact ? "Explanation" : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Icon, { name: "lightbulb", size: 14 }), " Explanation"), tag && /* @__PURE__ */ React.createElement("span", { className: compact ? "ml-2 text-[10.5px] font-medium" : "ml-auto text-[10.5px] font-medium", style: differs ? { color: "var(--flag)" } : small }, tag)), /* @__PURE__ */ React.createElement("div", { className: compact ? "text-xs mt-1.5 space-y-2.5" : "px-4 py-3.5 text-[14px] leading-relaxed space-y-3", style: small }, differs && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg px-3 py-2.5 leading-snug", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, /* @__PURE__ */ React.createElement("strong", null, "The PDF's answer key says ", q.correctOption, ", but working it out leads to ", q.aiAnswer, "."), " ", q.correctOption, " is marked correct because it's the document's own answer. Compare the two and decide for yourself."), q.explanation ? /* @__PURE__ */ React.createElement("div", null, differs && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink)" } }, "Working that leads to ", q.aiAnswer), /* @__PURE__ */ React.createElement(MathText, { text: q.explanation })) : /* @__PURE__ */ React.createElement("div", null, "No worked solution has been written for this question yet."), differs && q.keyExplanation && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink)" } }, "Why the key says ", q.correctOption), /* @__PURE__ */ React.createElement(MathText, { text: q.keyExplanation })), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, !q.explanation && btn("own", differs ? `Work it out (without the key)` : "Write an explanation"), differs && !q.keyExplanation && btn("key", `Explain why the key says ${q.correctOption}`)), err && /* @__PURE__ */ React.createElement("div", { className: "text-xs", style: { color: "var(--wrong)" } }, err)));
+}
 function ResumeModal({ onResume, onDiscard, activeTest }) {
   const remaining = (activeTest == null ? void 0 : activeTest.mode) === "exam" ? fmtTime(activeTest.remainingSeconds) : fmtTime(activeTest.elapsedSeconds || 0);
   return /* @__PURE__ */ React.createElement(Modal, null, /* @__PURE__ */ React.createElement("div", { className: "p-7 text-center" }, /* @__PURE__ */ React.createElement("div", { className: "w-12 h-12 rounded-full mx-auto flex items-center justify-center mb-4", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "history", size: 22 })), /* @__PURE__ */ React.createElement("h2", { className: "serif text-xl font-semibold mb-1.5" }, "Unfinished test found"), /* @__PURE__ */ React.createElement("p", { className: "text-sm mb-5", style: { color: "var(--ink-soft)" } }, "You have a ", activeTest.mode === "exam" ? "timed exam" : "study session", " in progress \u2014 question ", activeTest.currentIndex + 1, " of ", activeTest.questions.length, ", ", activeTest.mode === "exam" ? "time left" : "time elapsed", " ", remaining, "."), /* @__PURE__ */ React.createElement("div", { className: "flex flex-col gap-2" }, /* @__PURE__ */ React.createElement("button", { onClick: onResume, className: "py-2.5 rounded-lg text-sm font-semibold", style: { background: "var(--ink)", color: "var(--paper)" } }, "Resume test"), /* @__PURE__ */ React.createElement("button", { onClick: onDiscard, className: "py-2.5 rounded-lg text-sm font-medium", style: { border: "1px solid var(--rule)", color: "var(--wrong)" } }, "Discard & start new"))));
@@ -2116,6 +2194,7 @@ async function runExtraction(file, ctx) {
 function summaryLines(s) {
   const lines = [];
   lines.push(`${s.count} question${s.count === 1 ? "" : "s"} read${s.recovered ? ` (${s.recovered} recovered on a second look)` : ""}.`);
+  if (s.keyDiffers) lines.push(`For ${s.keyDiffers}, the AI's own working disagreed with the key. The key's answer is marked correct, and each explanation says clearly that they differ.`);
   if (s.keyEntries) lines.push(s.keySkipped ? `Answer key not applied: ${s.keySkipped}.` : `Answers taken from the PDF's own key for ${s.keyMatched}.`);
   if (s.missing && s.missing.length) lines.push(`Couldn't read: Q${s.missing.slice(0, 12).join(", Q")}${s.missing.length > 12 ? " \u2026" : ""}. Add them under Review & fix, or re-upload.`);
   if (s.skipped && s.skipped.length) lines.push(`${s.skipped.length} of ${s.groups} part${s.groups === 1 ? "" : "s"} failed: ${s.skipped[0].message}`);
@@ -2702,7 +2781,7 @@ function ExamScreen({ state, setState, push, onFinish }) {
       /* @__PURE__ */ React.createElement("span", { className: "text-[14.5px] leading-snug pt-0.5 flex-1" }, /* @__PURE__ */ React.createElement(MathText, { text: opt.text })),
       icon && /* @__PURE__ */ React.createElement(Icon, { name: icon, size: 17, className: "mt-0.5 shrink-0", style: { color: icon === "check-circle-2" ? "var(--correct)" : "var(--wrong)" } })
     );
-  })), test.mode === "study" && selected !== void 0 && /* @__PURE__ */ React.createElement("details", { className: "mt-5 rounded-xl overflow-hidden", style: { border: "1px solid var(--rule)" }, open: true }, /* @__PURE__ */ React.createElement("summary", { className: "px-4 py-3 text-sm font-semibold cursor-pointer flex items-center gap-2", style: { background: "var(--paper)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "lightbulb", size: 14 }), " Explanation", q.answerSource && /* @__PURE__ */ React.createElement("span", { className: "ml-auto text-[10.5px] font-medium", style: { color: "var(--ink-soft)" } }, q.answerSource === "key" ? "Answer from the PDF's key" : "Answer worked out by AI")), /* @__PURE__ */ React.createElement("div", { className: "px-4 py-3.5 text-[14px] leading-relaxed", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: q.explanation || (q.answerSource === "key" ? "No worked solution for this one \u2014 the answer comes straight from the PDF's own answer key." : "No explanation provided.") })))), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mt-4 gap-2" }, /* @__PURE__ */ React.createElement(
+  })), test.mode === "study" && selected !== void 0 && /* @__PURE__ */ React.createElement(ExplanationBox, { q, state, onSaved: (patch) => applyQuestionEdit(setState, { ...q, ...patch }) })), /* @__PURE__ */ React.createElement("div", { className: "flex items-center justify-between mt-4 gap-2" }, /* @__PURE__ */ React.createElement(
     "button",
     {
       onClick: () => goto(test.currentIndex - 1),
@@ -2851,7 +2930,12 @@ function ResultsScreen({ state, setState, result, push, onExit }) {
     label
   ))), /* @__PURE__ */ React.createElement("div", { className: "space-y-3 max-h-[480px] overflow-y-auto scrollthin pr-1" }, filtered.length === 0 && /* @__PURE__ */ React.createElement("div", { className: "text-sm text-center py-8", style: { color: "var(--ink-soft)" } }, "Nothing here."), filtered.map((g, i) => {
     var _a, _b;
-    return /* @__PURE__ */ React.createElement("div", { key: g.id, className: "rounded-xl p-4", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-2 flex-wrap text-[11px]", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold", style: { color: "var(--ink)" } }, "Q", g.number), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", g.subject), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", g.year), (qTimes[g.id] || 0) >= 1 && /* @__PURE__ */ React.createElement("span", null, "\xB7 \u23F1 ", fmtDur(qTimes[g.id])), g.answered ? g.correct ? /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--correct-soft)", color: "var(--correct)" } }, "Correct") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--wrong-soft)", color: "var(--wrong)" } }, "Incorrect") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--paper)" } }, "Unanswered"), /* @__PURE__ */ React.createElement("button", { onClick: () => setEditingQ(questions.find((x) => x.id === g.id)), className: "ml-auto flex items-center gap-1 px-2 py-0.5 rounded-full hover:opacity-80", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 10 }), " Fix")), g.passage && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg p-3 mb-2 text-[12.5px] leading-relaxed", style: { background: "var(--paper)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: g.passage })), /* @__PURE__ */ React.createElement(PageImageViewer, { question: g, bank: state.bank }), /* @__PURE__ */ React.createElement("div", { className: "text-sm mb-2 serif" }, /* @__PURE__ */ React.createElement(MathText, { text: g.questionText })), /* @__PURE__ */ React.createElement("div", { className: "text-xs space-y-1" }, /* @__PURE__ */ React.createElement("div", { style: { color: "var(--ink-soft)" } }, "Your answer: ", /* @__PURE__ */ React.createElement("span", { className: "font-medium", style: { color: g.answered ? g.correct ? "var(--correct)" : "var(--wrong)" : "var(--ink-soft)" } }, g.selected ? `${g.selected}. ${((_a = g.options.find((o) => o.label === g.selected)) == null ? void 0 : _a.text) || ""}` : "\u2014")), !g.correct && /* @__PURE__ */ React.createElement("div", { style: { color: "var(--ink-soft)" } }, "Correct answer: ", /* @__PURE__ */ React.createElement("span", { className: "font-medium", style: { color: "var(--correct)" } }, g.correctOption, ". ", (_b = g.options.find((o) => o.label === g.correctOption)) == null ? void 0 : _b.text))), g.explanation && /* @__PURE__ */ React.createElement("details", { className: "mt-2" }, /* @__PURE__ */ React.createElement("summary", { className: "text-xs font-medium cursor-pointer", style: { color: "var(--gold)" } }, "Explanation"), /* @__PURE__ */ React.createElement("div", { className: "text-xs mt-1.5", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: g.explanation }))));
+    return /* @__PURE__ */ React.createElement("div", { key: g.id, className: "rounded-xl p-4", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2 mb-2 flex-wrap text-[11px]", style: { color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement("span", { className: "font-semibold", style: { color: "var(--ink)" } }, "Q", g.number), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", g.subject), /* @__PURE__ */ React.createElement("span", null, "\xB7 ", g.year), (qTimes[g.id] || 0) >= 1 && /* @__PURE__ */ React.createElement("span", null, "\xB7 \u23F1 ", fmtDur(qTimes[g.id])), g.answered ? g.correct ? /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--correct-soft)", color: "var(--correct)" } }, "Correct") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--wrong-soft)", color: "var(--wrong)" } }, "Incorrect") : /* @__PURE__ */ React.createElement("span", { className: "px-2 py-0.5 rounded-full", style: { background: "var(--paper)" } }, "Unanswered"), /* @__PURE__ */ React.createElement("button", { onClick: () => setEditingQ(questions.find((x) => x.id === g.id)), className: "ml-auto flex items-center gap-1 px-2 py-0.5 rounded-full hover:opacity-80", style: { border: "1px solid var(--rule)" } }, /* @__PURE__ */ React.createElement(Icon, { name: "pencil", size: 10 }), " Fix")), g.passage && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg p-3 mb-2 text-[12.5px] leading-relaxed", style: { background: "var(--paper)", color: "var(--ink-soft)" } }, /* @__PURE__ */ React.createElement(MathText, { text: g.passage })), /* @__PURE__ */ React.createElement(PageImageViewer, { question: g, bank: state.bank }), /* @__PURE__ */ React.createElement("div", { className: "text-sm mb-2 serif" }, /* @__PURE__ */ React.createElement(MathText, { text: g.questionText })), /* @__PURE__ */ React.createElement("div", { className: "text-xs space-y-1" }, /* @__PURE__ */ React.createElement("div", { style: { color: "var(--ink-soft)" } }, "Your answer: ", /* @__PURE__ */ React.createElement("span", { className: "font-medium", style: { color: g.answered ? g.correct ? "var(--correct)" : "var(--wrong)" : "var(--ink-soft)" } }, g.selected ? `${g.selected}. ${((_a = g.options.find((o) => o.label === g.selected)) == null ? void 0 : _a.text) || ""}` : "\u2014")), !g.correct && /* @__PURE__ */ React.createElement("div", { style: { color: "var(--ink-soft)" } }, "Correct answer: ", /* @__PURE__ */ React.createElement("span", { className: "font-medium", style: { color: "var(--correct)" } }, g.correctOption, ". ", (_b = g.options.find((o) => o.label === g.correctOption)) == null ? void 0 : _b.text))), /* @__PURE__ */ React.createElement(ExplanationBox, { compact: true, q: g, state, onSaved: (patch) => {
+      const base = questions.find((x) => x.id === g.id) || g;
+      const merged = { ...base, ...patch };
+      applyQuestionEdit(setState, merged);
+      setEdits((e) => ({ ...e, [merged.id]: merged }));
+    } }));
   }))), editingQ && /* @__PURE__ */ React.createElement(
     QuestionEditor,
     {
