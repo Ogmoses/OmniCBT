@@ -242,7 +242,7 @@ QUESTION NUMBERS AND ANSWERS
 - "number" is the question's own printed number, as an integer. Always fill it when a number is printed.
 - If a page shows an answer key or marking scheme (a table or list of letters per question number), copy every answer you can read into "answerKey" as {"<number>": "<letter>"}. For a row such as "Q1\u2013Q10  B B A A \u2026" write one entry per number. An answer-key page is NOT a set of questions: never turn its rows into questions.
 - "correctOption": if the key is visible, use it. Otherwise work the question out step by step, check the result by substituting back, and only then answer. If you are still not sure, give your best answer anyway \u2014 do NOT put a note about your own working in "check" ("check" is only for things you could not READ, or a question that looks wrong).
-- "explanation": a short, clean worked solution \u2014 at most two short sentences (about 40 words). Never write notes to yourself ("re-checking", "typo?", "hmm"). If the question looks wrong or inconsistent, say so in "check" and keep the explanation to what you can justify.
+- "explanation": a short, clean worked solution (about 60 words). Any derivation is numbered steps, ONE per line (separate the lines with \\n), where each step is an EXACT equivalence of the step before it, uses ONE rule named in square brackets (for example [distributive law]), and has every \u2229, \u222A, \u2212 and every sum or product written with explicit parentheses. Before writing it, check that your final expression is literally the option you name as correct (same sets or numbers, same operations, same grouping); if no option matches exactly, do not pick the nearest one \u2014 say so in "check". Never write notes to yourself ("re-checking", "typo?", "hmm"). If the question looks wrong or inconsistent, say so in "check" and keep the explanation to what you can justify.
 - "passage": ONLY text shared by several questions (a comprehension passage) or the sentence an underlined word comes from. NEVER copy the question itself, or any part of it, into "passage".
 
 OTHER RULES
@@ -886,6 +886,69 @@ async function askText({ provider, apiKey, model, system, user, maxTokens = 900 
   const cand = d && d.candidates && d.candidates[0];
   return cand && cand.content && cand.content.parts ? cand.content.parts.map((p) => p.text).filter(Boolean).join("") : "";
 }
+function normExpr(s) {
+  let t = String(s === void 0 || s === null ? "" : s);
+  t = t.replace(/\$/g, "");
+  t = t.replace(/\\(?:left|right|bigl|bigr|Bigl|Bigr|biggl|biggr)\b/g, "");
+  t = t.replace(/\\[,;:! ]|\\quad|\\qquad/g, "");
+  t = t.replace(/\\overline\s*\{([^{}]*)\}/g, "($1)'");
+  t = t.replace(/\^\s*\{\s*(?:\\prime|c|\\complement)\s*\}|\^\s*(?:\\prime|c)(?![A-Za-z])|[′’]/g, "'");
+  t = t.replace(/\\(?:d|t)?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, "($1)/($2)");
+  t = t.replace(/\\sqrt\s*\[([^\]]*)\]\s*\{([^{}]*)\}/g, "root($1,$2)").replace(/\\sqrt\s*\{([^{}]*)\}/g, "root(2,$1)");
+  t = t.replace(/\\(?:text|mathrm|mathbb|mathit|operatorname)\s*\{([^{}]*)\}/g, "$1");
+  t = t.replace(/\\cap|∩/g, "\u2229").replace(/\\cup|∪/g, "\u222A").replace(/\\emptyset|\\varnothing|∅/g, "\u2205");
+  t = t.replace(/\\setminus|\\backslash|[−–—]/g, "-");
+  t = t.replace(/\\subseteq|⊆/g, "\u2286").replace(/\\subset|⊂/g, "\u2282").replace(/\\in(?![A-Za-z])|∈/g, "\u2208");
+  t = t.replace(/\\leq?(?![A-Za-z])|≤/g, "\u2264").replace(/\\geq?(?![A-Za-z])|≥/g, "\u2265").replace(/\\neq|≠/g, "\u2260");
+  t = t.replace(/\\cdot|\\times|[×·]/g, "*").replace(/\\ln(?![A-Za-z])/g, "ln").replace(/\\log(?![A-Za-z])/g, "log");
+  t = t.replace(/\^\s*\{([^{}]*)\}/g, "^$1").replace(/_\s*\{([^{}]*)\}/g, "_$1");
+  t = t.replace(/[{}]/g, "").replace(/\s+/g, "");
+  let prev;
+  do {
+    prev = t;
+    t = t.replace(/\(([A-Za-z0-9.]+'?)\)/g, "$1");
+  } while (t !== prev);
+  return stripOuterParens(t);
+}
+function stripOuterParens(t) {
+  while (t.length > 1 && t[0] === "(" && t[t.length - 1] === ")") {
+    let depth = 0, closesAtEnd = true;
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] === "(") depth++;
+      else if (t[i] === ")") depth--;
+      if (depth === 0 && i < t.length - 1) {
+        closesAtEnd = false;
+        break;
+      }
+    }
+    if (!closesAtEnd) break;
+    t = t.slice(1, -1);
+  }
+  return t;
+}
+const looseExpr = (s) => normExpr(s).replace(/[()]/g, "");
+function optionMatchingResult(q, result) {
+  const forms = (txt) => {
+    const n = normExpr(txt);
+    const parts = n.split("=").map(stripOuterParens).filter(Boolean);
+    return { whole: n, sides: n.includes("=") ? parts : [] };
+  };
+  const r = forms(result);
+  if (r.whole.replace(/[()]/g, "").length < 3) return null;
+  const opts = (q.options || []).map((o) => ({ label: o.label, f: forms(o.text) }));
+  const unique = (hits) => {
+    const set = [...new Set(hits)];
+    return set.length === 1 ? set[0] : null;
+  };
+  let u = unique(opts.filter((o) => o.f.whole === r.whole).map((o) => o.label));
+  if (u) return u;
+  const rl = looseExpr(result);
+  u = unique(opts.filter((o) => looseExpr(o.f.whole) === rl).map((o) => o.label));
+  if (u) return u;
+  const rc = [r.whole, ...r.sides];
+  u = unique(opts.filter((o) => [o.f.whole, ...o.f.sides].some((c) => rc.includes(c))).map((o) => o.label));
+  return u;
+}
 function inferAnswerFromText(text) {
   const t = String(text || "");
   const fin = t.match(/^\s*FINAL:\s*\(?([A-Ea-e])\)?\b/m);
@@ -904,18 +967,48 @@ function tidySteps(text) {
   if (/(^|\s)1[.)]\s/.test(text) && /\s2[.)]\s/.test(text)) return text.replace(/\s+(\d{1,2}[.)]\s)/g, "\n$1").trim();
   return text;
 }
-function parseWrittenExplanation(raw) {
+function parseWrittenExplanation(raw, q) {
   let text = String(raw || "").trim();
-  let letter = null;
-  const m = text.match(/\n?[ \t]*FINAL:[ \t]*\(?([A-Ea-e])\)?[^\n]*$/i);
-  if (m) {
-    letter = m[1].toUpperCase();
-    text = text.slice(0, m.index).trim();
-  } else letter = inferAnswerFromText(text);
-  return { text: tidySteps(text), letter };
+  let letter = null, none = false, result = "";
+  const fm = text.match(/\n?[ \t]*FINAL:[ \t]*\(?(NONE|[A-Ea-e])\)?[^\n]*$/i);
+  if (fm) {
+    if (/^none$/i.test(fm[1])) none = true;
+    else letter = fm[1].toUpperCase();
+    text = text.slice(0, fm.index).trim();
+  }
+  const rm = text.match(/\n?[ \t]*RESULT:[ \t]*([^\n]*)$/i);
+  if (rm) {
+    result = rm[1].trim();
+    text = text.slice(0, rm.index).trim();
+  }
+  if (!fm) letter = inferAnswerFromText(text);
+  if (q && result && !none) {
+    const hit = optionMatchingResult(q, result);
+    if (hit) letter = hit;
+  }
+  return { text: tidySteps(text), letter, none, result };
 }
 function explanationPrompt(q, mode) {
-  const system = "You are a patient, accurate tutor. Write a SHORT worked solution for the multiple-choice question: at most about 70 words, 3 or 4 numbered steps, one step per line. Do not restate the question and do not repeat yourself. Put ALL maths inside $...$ LaTeX (for example $\\frac{1}{2}$, $x^{2}$, $\\sqrt[3]{2}$). Plain text only: no headings, no markdown. Never write notes to yourself. If the question depends on a diagram you cannot see, say so. Finish with one last line, exactly: FINAL: X (where X is the letter of the option that is actually correct).";
+  const system = [
+    "You are a patient, accurate tutor. Write a SHORT worked solution (at most about 90 words) for the multiple-choice question below.",
+    "",
+    "FORMAT",
+    "- 3 to 5 numbered steps, ONE step per line. Do not restate the question, do not repeat yourself, no headings or markdown, and never write notes to yourself.",
+    "- Put ALL maths inside $...$ LaTeX (for example $\\frac{1}{2}$, $x^{2}$, $\\sqrt[3]{2}$). If the question depends on a diagram you cannot see, say so.",
+    "",
+    "RULES FOR EVERY STEP (strict)",
+    '- Each step must be an EXACT EQUIVALENCE of the step before it: the new expression equals the old one for every value or set \u2014 never merely "similar", "roughly" or "implied". Start from an expression in the question or an option and transform it; never jump.',
+    "- ONE rule per step, named in square brackets at the end of the line, for example [distributive law], [De Morgan], [complement law], [identity law], [absorption], [expand], [factorise]. If two rules are needed, use two steps.",
+    "- Write every expression with EXPLICIT parentheses around each \u2229, \u222A and \u2212 (and around each sum or product), so the grouping never depends on precedence: $(A \\cap B) \\cup (A \\cap C)$, never $A \\cap B \\cup A \\cap C$.",
+    "- A step that uses a condition given in the question says so in its brackets, for example [given: $A \\cap B' = A$].",
+    "",
+    "CHECK BEFORE YOU WRITE",
+    "- Work the whole solution out first. Then compare your last expression with EVERY option: the option you name must be literally the same expression (same sets or numbers, same operations, same grouping). If no option matches exactly, do not pick the nearest one \u2014 say so.",
+    "",
+    "END with exactly these two lines:",
+    "RESULT: <your last expression, copied exactly from your final step>",
+    "FINAL: <the letter of the option that expression matches, or NONE if no option matches exactly>"
+  ].join("\n");
   const opts = (q.options || []).map((o) => `${o.label}. ${o.text}`).join("\n");
   let user = (q.passage ? `Passage: ${q.passage}
 ` : "") + `Question: ${q.questionText}
@@ -924,7 +1017,7 @@ ${opts}
 `;
   if (mode === "key") {
     user += `
-The official answer key says the correct option is ${q.correctOption}. Explain briefly why ${q.correctOption} is correct. If, once worked out, ${q.correctOption} does NOT actually satisfy the question, say so plainly, show what you get instead, and give THAT letter in the FINAL line \u2014 do not bend the maths to fit the key.`;
+The official answer key says the correct option is ${q.correctOption}. Check whether option ${q.correctOption}'s expression is exactly what the working reaches. If it is, explain why. If it is not, say so plainly, show what you get instead, and give THAT option's letter in FINAL (or NONE) \u2014 do not bend the maths to fit the key.`;
   }
   return { system, user };
 }
@@ -1976,6 +2069,8 @@ function ExplanationBox({ q, state, onSaved, compact }) {
   const guessOnly = keyed && !q.explanation && !!q.aiAnswer && q.aiAnswer !== q.correctOption;
   const keyWork = q.keyExplanation ? q.keyExplanationAnswer || inferAnswerFromText(q.keyExplanation) : null;
   const keyWorkFails = !!keyWork && keyWork !== q.correctOption;
+  const noMatch = !!q.explanationNone;
+  const askKey = keyed && (differs || noMatch);
   const generate = async (mode) => {
     if (!state.apiKey) {
       setErr("Add your API key (top right) to write explanations.");
@@ -1986,12 +2081,12 @@ function ExplanationBox({ q, state, onSaved, compact }) {
     try {
       const { system, user } = explanationPrompt(q, mode);
       const raw = await askText({ provider: state.provider, apiKey: state.apiKey, model: state.model, system, user });
-      const { text, letter } = parseWrittenExplanation(raw);
+      const { text, letter, none } = parseWrittenExplanation(raw, q);
       if (!text) throw new Error("The AI sent back nothing \u2014 try again.");
-      if (mode === "key") onSaved({ keyExplanation: text, keyExplanationAnswer: letter || void 0 });
+      if (mode === "key") onSaved({ keyExplanation: text, keyExplanationAnswer: letter || void 0, keyExplanationNone: none || void 0 });
       else {
-        const patch = { explanation: text, explanationAnswer: letter || void 0 };
-        if (keyed && letter) patch.aiAnswer = letter !== q.correctOption ? letter : void 0;
+        const patch = { explanation: text, explanationAnswer: letter || void 0, explanationNone: none || void 0 };
+        if (keyed && (letter || none)) patch.aiAnswer = letter && letter !== q.correctOption ? letter : void 0;
         onSaved(patch);
       }
     } catch (e) {
@@ -2014,9 +2109,9 @@ function ExplanationBox({ q, state, onSaved, compact }) {
     busy === mode ? "Writing\u2026" : label
   );
   const warn = (children) => /* @__PURE__ */ React.createElement("div", { className: "rounded-lg px-3 py-2.5 leading-snug", style: { background: "var(--flag-soft)", color: "var(--flag)" } }, children);
-  const tag = differs ? keyed ? "Key \u2260 working" : "Check this answer" : guessOnly ? "Key \u2260 first guess" : agrees ? "Working agrees with key" : q.answerSource === "key" ? "Answer from the PDF's key" : q.answerSource === "ai" ? "Answer worked out by AI" : "";
-  const tagWarn = differs || guessOnly;
-  return /* @__PURE__ */ React.createElement("details", { className: compact ? "mt-2" : "mt-5 rounded-xl overflow-hidden", style: compact ? void 0 : { border: "1px solid var(--rule)" }, open: !compact }, /* @__PURE__ */ React.createElement("summary", { className: compact ? "text-xs font-medium cursor-pointer" : "px-4 py-3 text-sm font-semibold cursor-pointer flex items-center gap-2", style: compact ? { color: "var(--gold)" } : { background: "var(--paper)" } }, compact ? "Explanation" : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Icon, { name: "lightbulb", size: 14 }), " Explanation"), tag && /* @__PURE__ */ React.createElement("span", { className: compact ? "ml-2 text-[10.5px] font-medium" : "ml-auto text-[10.5px] font-medium", style: tagWarn ? { color: "var(--flag)" } : small }, tag)), /* @__PURE__ */ React.createElement("div", { className: compact ? "text-xs mt-1.5 space-y-2.5" : "px-4 py-3.5 text-[14px] leading-relaxed space-y-3", style: { ...small, whiteSpace: "pre-line" } }, differs && keyed && warn(/* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("strong", null, "The PDF's answer key says ", q.correctOption, ", but the working below leads to ", working, "."), " ", q.correctOption, " is marked correct because it's the document's own answer. Compare the two and decide for yourself.")), differs && !keyed && warn(/* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("strong", null, "Heads up: the answer marked correct (", q.correctOption, ") was only the AI's first guess, and the working below leads to ", working, "."), " There was no answer key to check against \u2014 confirm with your source.")), guessOnly && warn(/* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("strong", null, "The PDF's answer key says ", q.correctOption, "."), " The AI's quick first read of this question gave ", q.aiAnswer, ", but there's no worked solution behind that. ", q.correctOption, " is marked correct (it's the document's answer). Tap \u201CWork it out\u201D for an independent check.")), agrees && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg px-3 py-2 leading-snug", style: { background: "var(--correct-soft)", color: "var(--correct)" } }, "\u2713 The working reaches ", q.correctOption, ", the same as the PDF's answer key."), q.explanation ? /* @__PURE__ */ React.createElement("div", null, differs && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink)" } }, "Working that leads to ", working), /* @__PURE__ */ React.createElement(MathText, { text: q.explanation })) : /* @__PURE__ */ React.createElement("div", null, "No worked solution has been written for this question yet."), differs && keyed && q.keyExplanation && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink)" } }, "Trying to make the key's answer (", q.correctOption, ") work"), /* @__PURE__ */ React.createElement(MathText, { text: q.keyExplanation }), keyWorkFails && /* @__PURE__ */ React.createElement("div", { className: "mt-2 font-medium", style: { color: "var(--flag)" } }, "Even with the key's answer in mind, this working ends at ", keyWork, " \u2014 so the key may be wrong here.")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, !q.explanation && btn("own", guessOnly ? "Work it out (independent check)" : "Write an explanation"), differs && keyed && !q.keyExplanation && btn("key", `Explain why the key says ${q.correctOption}`)), err && /* @__PURE__ */ React.createElement("div", { className: "text-xs", style: { color: "var(--wrong)" } }, err)));
+  const tag = noMatch ? "No option matches" : differs ? keyed ? "Key \u2260 working" : "Check this answer" : guessOnly ? "Key \u2260 first guess" : agrees ? "Working agrees with key" : q.answerSource === "key" ? "Answer from the PDF's key" : q.answerSource === "ai" ? "Answer worked out by AI" : "";
+  const tagWarn = differs || guessOnly || noMatch;
+  return /* @__PURE__ */ React.createElement("details", { className: compact ? "mt-2" : "mt-5 rounded-xl overflow-hidden", style: compact ? void 0 : { border: "1px solid var(--rule)" }, open: !compact }, /* @__PURE__ */ React.createElement("summary", { className: compact ? "text-xs font-medium cursor-pointer" : "px-4 py-3 text-sm font-semibold cursor-pointer flex items-center gap-2", style: compact ? { color: "var(--gold)" } : { background: "var(--paper)" } }, compact ? "Explanation" : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Icon, { name: "lightbulb", size: 14 }), " Explanation"), tag && /* @__PURE__ */ React.createElement("span", { className: compact ? "ml-2 text-[10.5px] font-medium" : "ml-auto text-[10.5px] font-medium", style: tagWarn ? { color: "var(--flag)" } : small }, tag)), /* @__PURE__ */ React.createElement("div", { className: compact ? "text-xs mt-1.5 space-y-2.5" : "px-4 py-3.5 text-[14px] leading-relaxed space-y-3", style: { ...small, whiteSpace: "pre-line" } }, differs && keyed && warn(/* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("strong", null, "The PDF's answer key says ", q.correctOption, ", but the working below leads to ", working, "."), " ", q.correctOption, " is marked correct because it's the document's own answer. Compare the two and decide for yourself.")), differs && !keyed && warn(/* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("strong", null, "Heads up: the answer marked correct (", q.correctOption, ") was only the AI's first guess, and the working below leads to ", working, "."), " There was no answer key to check against \u2014 confirm with your source.")), noMatch && warn(/* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("strong", null, "The working below ended at an expression that matches none of the options exactly."), " So the question, one of the options, or the answer key may contain an error \u2014 ", q.correctOption, " stays marked correct only because ", keyed ? "it's the document's own answer" : "it was the AI's first guess", ".")), guessOnly && warn(/* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("strong", null, "The PDF's answer key says ", q.correctOption, "."), " The AI's quick first read of this question gave ", q.aiAnswer, ", but there's no worked solution behind that. ", q.correctOption, " is marked correct (it's the document's answer). Tap \u201CWork it out\u201D for an independent check.")), agrees && /* @__PURE__ */ React.createElement("div", { className: "rounded-lg px-3 py-2 leading-snug", style: { background: "var(--correct-soft)", color: "var(--correct)" } }, "\u2713 The working reaches ", q.correctOption, ", the same as the PDF's answer key."), q.explanation ? /* @__PURE__ */ React.createElement("div", null, differs && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink)" } }, "Working that leads to ", working), noMatch && /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink)" } }, "Working"), /* @__PURE__ */ React.createElement(MathText, { text: q.explanation })) : /* @__PURE__ */ React.createElement("div", null, "No worked solution has been written for this question yet."), askKey && q.keyExplanation && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("div", { className: "text-[11px] font-semibold uppercase tracking-wide mb-1", style: { color: "var(--ink)" } }, "Trying to make the key's answer (", q.correctOption, ") work"), /* @__PURE__ */ React.createElement(MathText, { text: q.keyExplanation }), keyWorkFails && /* @__PURE__ */ React.createElement("div", { className: "mt-2 font-medium", style: { color: "var(--flag)" } }, "Even with the key's answer in mind, this working ends at ", keyWork, " \u2014 so the key may be wrong here."), q.keyExplanationNone && /* @__PURE__ */ React.createElement("div", { className: "mt-2 font-medium", style: { color: "var(--flag)" } }, "Even with the key's answer in mind, this working found no option that matches exactly \u2014 so the key may be wrong here.")), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, !q.explanation && btn("own", guessOnly ? "Work it out (independent check)" : "Write an explanation"), askKey && !q.keyExplanation && btn("key", `Explain why the key says ${q.correctOption}`)), err && /* @__PURE__ */ React.createElement("div", { className: "text-xs", style: { color: "var(--wrong)" } }, err)));
 }
 function ResumeModal({ onResume, onDiscard, activeTest }) {
   const remaining = (activeTest == null ? void 0 : activeTest.mode) === "exam" ? fmtTime(activeTest.remainingSeconds) : fmtTime(activeTest.elapsedSeconds || 0);
